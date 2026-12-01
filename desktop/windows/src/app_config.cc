@@ -166,9 +166,14 @@ std::filesystem::path AppConfig::DefaultDebugAudioDirectory() {
     return KnownFolder(FOLDERID_LocalAppData, L"LOCALAPPDATA") / L"VoiceStick" / L"DebugAudio";
 }
 
+std::filesystem::path AppConfig::DefaultNotesDirectory() {
+    return KnownFolder(FOLDERID_Documents, L"USERPROFILE") / L"voicestick";
+}
+
 AppConfig AppConfig::Defaults() {
     AppConfig config;
     config.debug_audio_directory = DefaultDebugAudioDirectory();
+    config.notes_directory = DefaultNotesDirectory();
     return config;
 }
 
@@ -238,6 +243,9 @@ void ApplyConfigValue(AppConfig& config, const std::string& key, const std::stri
     if (key == "auto_enter") config.auto_enter = BoolValue(value, config.auto_enter);
     if (key == "debug_audio_cache") config.debug_audio_cache = BoolValue(value, config.debug_audio_cache);
     if (key == "debug_audio_dir" && !value.empty()) config.debug_audio_directory = std::filesystem::path(value);
+    if (key == "notes_directory" && !value.empty()) config.notes_directory = std::filesystem::path(value);
+    if (key == "speaker_name") config.speaker_name = value;
+    if (key == "auto_sync_recordings") config.auto_sync_recordings = BoolValue(value, config.auto_sync_recordings);
     if (key == "paired_device") {
         auto entry = ParsePairedDeviceEntry(value);
         if (!entry.device_id.empty()) config.paired_devices.push_back(entry);
@@ -338,6 +346,11 @@ AppConfig AppConfig::Load() {
         if (auto value = TomlString(table, "debug_audio_dir"); value && !value->empty()) {
             config.debug_audio_directory = std::filesystem::path(*value);
         }
+        if (auto value = TomlString(table, "notes_directory"); value && !value->empty()) {
+            config.notes_directory = std::filesystem::path(*value);
+        }
+        if (auto value = TomlString(table, "speaker_name")) config.speaker_name = *value;
+        if (auto value = TomlBool(table, "auto_sync_recordings")) config.auto_sync_recordings = *value;
         for (const auto& value : TomlStringArray(table, "paired_device")) {
             auto entry = ParsePairedDeviceEntry(value);
             if (!entry.device_id.empty()) config.paired_devices.push_back(entry);
@@ -387,6 +400,9 @@ void AppConfig::Save() const {
     output << "auto_enter = " << (auto_enter ? "true" : "false") << "\n";
     output << "debug_audio_cache = " << (debug_audio_cache ? "true" : "false") << "\n";
     output << "debug_audio_dir = \"" << TomlEscape(debug_audio_directory.string()) << "\"\n";
+    output << "notes_directory = \"" << TomlEscape(notes_directory.string()) << "\"\n";
+    output << "speaker_name = \"" << TomlEscape(speaker_name) << "\"\n";
+    output << "auto_sync_recordings = " << (auto_sync_recordings ? "true" : "false") << "\n";
     if (!paired_devices.empty()) {
         output << "paired_device = [\n";
         for (const auto& entry : paired_devices) {
@@ -588,15 +604,21 @@ std::string OverlayPositionDisplayName(OverlayPosition position) {
 }
 
 std::string OutputTargetName(OutputTarget target) {
-    return target == OutputTarget::kSubtitle ? "subtitle" : "focused_app";
+    if (target == OutputTarget::kSubtitle) return "subtitle";
+    if (target == OutputTarget::kNotes) return "notes";
+    return "focused_app";
 }
 
 OutputTarget OutputTargetFromName(std::string_view name) {
-    return name == "subtitle" ? OutputTarget::kSubtitle : OutputTarget::kFocusedApp;
+    if (name == "subtitle") return OutputTarget::kSubtitle;
+    if (name == "notes") return OutputTarget::kNotes;
+    return OutputTarget::kFocusedApp;
 }
 
 std::string OutputTargetDisplayName(OutputTarget target) {
-    return target == OutputTarget::kSubtitle ? "Subtitle" : "Focused App";
+    if (target == OutputTarget::kSubtitle) return "Subtitle";
+    if (target == OutputTarget::kNotes) return "Notes";
+    return "Focused App";
 }
 
 std::string TextTransformName(TextTransform transform) {

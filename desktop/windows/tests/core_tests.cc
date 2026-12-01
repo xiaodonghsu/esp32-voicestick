@@ -3,6 +3,7 @@
 #include "ble_protocol.h"
 #include "byte_utils.h"
 #include "firmware_manifest.h"
+#include "notes_writer.h"
 #include "ogg_opus_muxer.h"
 #include "openai_realtime_protocol.h"
 #include "voice_stick_coordinator.h"
@@ -12,8 +13,12 @@
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -40,7 +45,8 @@ public:
             AnnounceV2("6B85");
         }
     }
-    void AnnounceV2(const std::string& device_id, bool supported = true, bool with_imu = true) {
+    void AnnounceV2(const std::string& device_id, bool supported = true, bool with_imu = true,
+                    bool offline_recording = false) {
         if (supported) {
             DeviceInfoResult info;
             info.protocol_versions = {2};
@@ -49,6 +55,7 @@ public:
             info.buttons = {"primary", "secondary"};
             info.has_audio_in = true;
             info.has_display = true;
+            info.offline_recording = offline_recording;
             if (with_imu) {
                 info.imu = DeviceImuCapabilities{8192, 16.384, 100, true};
             }
@@ -105,6 +112,46 @@ public:
     bool IsConnected(const std::string& device_id) const override {
         return connected_device_ids.contains(device_id);
     }
+    void ListRecordings(const std::string&,
+                        std::function<void(bool ok, RecordingListResult list, std::string error)> completion) override {
+        ++list_calls;
+        RecordingListResult list;
+        list.total = static_cast<std::uint32_t>(device_recordings.size());
+        for (const auto& [id, bytes] : device_recordings) {
+            RecordingItem item;
+            item.id = id;
+            item.size = static_cast<std::uint32_t>(bytes.size());
+            item.duration_ms = 3000;
+            item.source = "offline";
+            list.recordings.push_back(item);
+        }
+        completion(true, list, {});
+    }
+    void ReadRecording(const std::string&,
+                       std::uint32_t recording_id,
+                       std::uint32_t offset,
+                       std::uint32_t length,
+                       std::function<void(bool ok, ByteVector data, std::string error)> completion) override {
+        const auto it = device_recordings.find(recording_id);
+        if (it == device_recordings.end()) {
+            completion(false, {}, "recording not found");
+            return;
+        }
+        const auto& bytes = it->second;
+        if (offset >= bytes.size()) {
+            completion(true, {}, {});
+            return;
+        }
+        const auto end = std::min<std::uint32_t>(offset + length, static_cast<std::uint32_t>(bytes.size()));
+        completion(true, ByteVector(bytes.begin() + offset, bytes.begin() + end), {});
+    }
+    void DeleteRecording(const std::string&,
+                         std::uint32_t recording_id,
+                         std::function<void(bool ok, std::string error)> completion) override {
+        deleted_recording_ids.push_back(recording_id);
+        device_recordings.erase(recording_id);
+        completion(true, {});
+    }
 
     std::vector<std::string> paired_device_ids;
     std::set<std::string> connected_device_ids;
@@ -114,6 +161,9 @@ public:
     std::vector<std::string> stopped_audio_in;
     std::vector<std::string> started_imu;
     std::vector<std::string> stopped_imu;
+    std::map<std::uint32_t, ByteVector> device_recordings;
+    std::vector<std::uint32_t> deleted_recording_ids;
+    int list_calls = 0;
 };
 
 class FakeAsrClient : public AsrClient {
@@ -214,8 +264,12 @@ public:
     void HideSubtitles() override {
         ++hide_subtitles_count;
     }
+    void ShowNotification(const std::string& title, const std::string& body) override {
+        notifications.push_back(title + "|" + body);
+    }
 
     std::vector<std::string> statuses;
+    std::vector<std::string> notifications;
     std::vector<ConnectedDevice> connected_devices;
     std::vector<DeviceInfo> device_infos;
     std::map<std::string, DeviceFirmwareInfo> firmware_info_by_device_id;
@@ -328,6 +382,77 @@ void EmitShakeSamples(FakeBleCentral& ble, const std::string& device_id) {
         frame.ax = ax;
         ble.on_imu_frame(device_id, frame);
     }
+}
+
+class ScopedTempDir {
+public:
+    ScopedTempDir() {
+        static std::atomic<int> counter{0};
+        path_ = std::filesystem::temp_directory_path() /
+                ("voicestick_tests_" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+                 "_" + std::to_string(counter.fetch_add(1)));
+        std::filesystem::create_directories(path_);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+std::string ReadFileText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path TodayNotePath(const std::filesystem::path& notes_directory) {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_value{};
+    localtime_s(&tm_value, &now);
+    char date_buf[16]{};
+    std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d", &tm_value);
+    return notes_directory / (std::string(date_buf) + ".md");
+}
+
+// Mirrors recording_clip_header_t on the firmware side: a 32-byte VSR1 header
+// followed by {u16 len; opus[len]} packets.
+ByteVector MakeRecordingClip(std::uint32_t clip_id, std::uint32_t duration_ms,
+                             const std::vector<ByteVector>& packets) {
+    ByteVector clip;
+    AppendAscii(clip, "VSR1");
+    AppendLe16(clip, 1);   // version
+    AppendLe16(clip, 32);  // header_size
+    AppendLe32(clip, clip_id);
+    AppendLe32(clip, 0);  // flags
+    AppendLe32(clip, duration_ms);
+    AppendLe32(clip, static_cast<std::uint32_t>(packets.size()));
+    std::uint32_t data_bytes = 0;
+    for (const auto& packet : packets) data_bytes += static_cast<std::uint32_t>(packet.size());
+    AppendLe32(clip, data_bytes);
+    AppendLe16(clip, 16000);
+    clip.push_back(1);   // channels
+    clip.push_back(60);  // frame_ms
+    for (const auto& packet : packets) {
+        AppendLe16(clip, static_cast<std::uint16_t>(packet.size()));
+        clip.insert(clip.end(), packet.begin(), packet.end());
+    }
+    return clip;
+}
+
+int CountFilesWithExtension(const std::filesystem::path& directory, const std::string& extension) {
+    if (!std::filesystem::exists(directory)) return 0;
+    int count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.is_regular_file() && entry.path().extension() == extension) ++count;
+    }
+    return count;
 }
 
 void TestDeviceIds() {
@@ -1330,6 +1455,392 @@ void TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError() {
     assert(!ui.cloud_upgrades.empty());
 }
 
+void TestFileChunkFrameAndRecordingRpcParsing() {
+    ByteVector frame;
+    frame.push_back(2);  // protocol version
+    frame.push_back(0x05);  // type_file
+    AppendLe16(frame, 12 + 3);  // payload_len
+    AppendLe32(frame, 7);  // file_id
+    AppendLe32(frame, 2);  // chunk_seq
+    AppendLe32(frame, 96);  // offset
+    frame.push_back(10);
+    frame.push_back(11);
+    frame.push_back(12);
+    auto parsed = BleProtocol::ParseFileChunkFrame(frame);
+    assert(parsed.has_value());
+    assert(parsed->file_id == 7);
+    assert(parsed->chunk_seq == 2);
+    assert(parsed->offset == 96);
+    assert((parsed->payload == ByteVector{10, 11, 12}));
+
+    auto bad_type = frame;
+    bad_type[1] = 0x06;
+    assert(!BleProtocol::ParseFileChunkFrame(bad_type));
+    assert(!BleProtocol::ParseFileChunkFrame(ByteVector{2, 0x05, 4, 0}));
+
+    auto list = BleProtocol::ParseControlMessage(
+        R"({"id":31,"result":{"total":2,"recordings":[)"
+        R"({"id":3,"size":128,"duration_ms":1500,"source":"offline"},)"
+        R"({"id":4,"size":64,"duration_ms":900,"source":"offline"}]}})");
+    assert(list && list->kind == ControlMessage::Kind::kRpcResponse);
+    assert(list->rpc_response.recording_list.has_value());
+    assert(list->rpc_response.recording_list->total == 2);
+    assert(list->rpc_response.recording_list->recordings.size() == 2);
+    assert(list->rpc_response.recording_list->recordings[0].id == 3);
+    assert(list->rpc_response.recording_list->recordings[0].size == 128);
+    assert(list->rpc_response.recording_list->recordings[0].duration_ms == 1500);
+    assert(list->rpc_response.recording_list->recordings[0].source == "offline");
+    assert(list->rpc_response.recording_list->recordings[1].id == 4);
+
+    auto read = BleProtocol::ParseControlMessage(
+        R"({"id":32,"result":{"recording_id":3,"sent":120,"eof":true}})");
+    assert(read && read->rpc_response.recording_read.has_value());
+    assert(read->rpc_response.recording_read->recording_id == 3);
+    assert(read->rpc_response.recording_read->sent == 120);
+    assert(read->rpc_response.recording_read->eof);
+
+    auto deleted = BleProtocol::ParseControlMessage(R"({"id":33,"result":{}})");
+    assert(deleted && !deleted->rpc_response.recording_read.has_value());
+
+    auto available = BleProtocol::ParseControlMessage(
+        R"({"event":"recording.available","data":{"count":2}})");
+    assert(available && available->kind == ControlMessage::Kind::kEvent);
+    assert(available->control_event.event == "recording.available");
+    assert(available->control_event.recording_count == 2);
+    assert(!BleProtocol::ParseControlMessage(R"({"event":"recording.available","data":{}})"));
+
+    const auto list_rpc = BleProtocol::RpcRecordingList(41, 0, 12);
+    assert(list_rpc.find("\"method\":\"recording.list\"") != std::string::npos);
+    assert(list_rpc.find("\"offset\":0") != std::string::npos);
+    assert(list_rpc.find("\"limit\":12") != std::string::npos);
+    const auto read_rpc = BleProtocol::RpcRecordingRead(42, 3, 1024, 8192);
+    assert(read_rpc.find("\"method\":\"recording.read\"") != std::string::npos);
+    assert(read_rpc.find("\"recording_id\":3") != std::string::npos);
+    assert(read_rpc.find("\"length\":8192") != std::string::npos);
+    const auto delete_rpc = BleProtocol::RpcRecordingDelete(43, 3);
+    assert(delete_rpc.find("\"method\":\"recording.delete\"") != std::string::npos);
+}
+
+void TestNotesWriter() {
+    ScopedTempDir dir;
+    NotesWriter writer(dir.path().string());
+
+    assert(NotesWriter::FormatDuration(0) == "00:00");
+    assert(NotesWriter::FormatDuration(499) == "00:00");
+    assert(NotesWriter::FormatDuration(500) == "00:01");
+    assert(NotesWriter::FormatDuration(61'000) == "01:01");
+    assert(NotesWriter::FormatDuration(3'600'000) == "60:00");
+    assert(NotesWriter::FormatDeviceId("") == "");
+    assert(NotesWriter::FormatDeviceId("5A74") == "VS-5A74");
+    assert(NotesWriter::FormatDeviceId("VS-5A74") == "VS-5A74");
+
+    NoteEntry entry;
+    entry.start_time = std::chrono::system_clock::now();
+    entry.duration_ms = 95'000;
+    entry.speaker = "张三";
+    entry.text = "会议纪要第一句。";
+    entry.device_id = "5A74";
+    entry.audio_path = "audio/demo.ogg";
+    entry.offline = true;
+    std::string error;
+    assert(writer.AppendNote(entry, &error));
+
+    NoteEntry second = entry;
+    second.text = "Second entry.";
+    second.offline = false;
+    second.audio_path.clear();
+    second.duration_ms = 1'000;
+    assert(writer.AppendNote(second, &error));
+
+    const auto md = ReadFileText(TodayNotePath(dir.path()));
+    const std::string date_line = "# " + TodayNotePath(dir.path()).stem().string() + " 语音笔记\n";
+    assert(md.find(date_line) == 0);
+    assert(md.find("张三（VS-5A74）") != std::string::npos);
+    assert(md.find("- 时长: 01:35\n") != std::string::npos);
+    assert(md.find("- 音频: audio/demo.ogg\n") != std::string::npos);
+    assert(md.find("- 来源: 离线录音（同步时间）\n") != std::string::npos);
+    assert(md.find("- 文本: 会议纪要第一句。\n") != std::string::npos);
+    assert(md.find("- 时长: 00:01\n") != std::string::npos);
+    assert(md.find("- 文本: Second entry.\n") != std::string::npos);
+    assert(md.find("- 来源") == md.rfind("- 来源"));
+}
+
+void TestCoordinatorNotesOutputWritesMarkdown() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.default_output_profile.target = OutputTarget::kNotes;
+    config.notes_directory = notes_dir.path();
+    config.speaker_name = "测试说话人";
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.Start();
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, 1000));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 1, 1060));
+    ble_ptr->on_audio_frame("5A74", AudioDataFrame(1, 2, 1540));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 3, 1600));
+    assert(asr_ptr->started);
+    assert(asr_ptr->last_chunk_was_final);
+    asr_ptr->on_final({"记录到笔记里的话"});
+
+    assert(input.pasted_text.empty());
+    assert(ui.final_countdowns.empty());
+    assert(!ui.notifications.empty());
+    assert(ui.notifications.back() == "VoiceStick|笔记已保存");
+
+    const auto md = ReadFileText(TodayNotePath(notes_dir.path()));
+    assert(md.find("- 文本: 记录到笔记里的话\n") != std::string::npos);
+    assert(md.find("测试说话人（VS-5A74）") != std::string::npos);
+    assert(md.find("- 时长: ") != std::string::npos);
+    assert(md.find("- 音频: audio/") != md.npos);
+    assert(md.find(".ogg\n") != std::string::npos);
+
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".ogg") == 1);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".tmp") == 0);
+    assert(HasDisplayScene(*ble_ptr, "idle", "5A74"));
+}
+
+void TestCoordinatorNotesOutputCancelsShortPressWithoutNote() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.default_output_profile.target = OutputTarget::kNotes;
+    config.notes_directory = notes_dir.path();
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    auto* asr_ptr = asr.get();
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(config, std::move(ble), std::move(asr), &ui, &input);
+    coordinator.Start();
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, 1000));
+    ble_ptr->on_audio_frame("5A74", EmptyEndFrame(1, 1, 1100));
+    assert(asr_ptr->cancelled);
+    assert(!asr_ptr->started);
+    assert(!std::filesystem::exists(TodayNotePath(notes_dir.path())));
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".ogg") == 0);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".tmp") == 0);
+}
+
+void TestCoordinatorRecordingSyncHappyPath() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    config.speaker_name = "同步说话人";
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->device_recordings[3] = MakeRecordingClip(3, 2500, {ByteVector{1, 2, 3, 4}, ByteVector{5, 6}});
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeAsrClient* sync_asr = nullptr;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [&](const AppConfig&) {
+            auto sync_client = std::make_unique<FakeAsrClient>();
+            sync_asr = sync_client.get();
+            return sync_client;
+        });
+    coordinator.Start();
+
+    ble_ptr->on_recording_available("5A74", 1);
+    assert(sync_asr != nullptr);
+    assert(sync_asr->started);
+    assert(sync_asr->last_chunk_was_final);
+    sync_asr->on_final({"同步下来的转写"});
+
+    assert(ble_ptr->deleted_recording_ids == std::vector<std::uint32_t>{3});
+    assert(ble_ptr->device_recordings.empty());
+    assert(!ui.notifications.empty());
+    assert(ui.notifications.back() == "VoiceStick|离线录音同步完成");
+
+    const auto md = ReadFileText(TodayNotePath(notes_dir.path()));
+    assert(md.find("- 文本: 同步下来的转写\n") != std::string::npos);
+    assert(md.find("同步说话人（VS-5A74）") != std::string::npos);
+    assert(md.find("- 来源: 离线录音（同步时间）\n") != std::string::npos);
+    assert(md.find("- 音频: audio/") != md.npos);
+    assert(md.find("_clip3_VS-5A74.ogg\n") != std::string::npos);
+
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".ogg") == 1);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".tmp") == 0);
+}
+
+void TestCoordinatorRecordingSyncAsrFailureKeepsAudio() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->device_recordings[7] = MakeRecordingClip(7, 1800, {ByteVector{9, 8, 7}});
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeAsrClient* sync_asr = nullptr;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [&](const AppConfig&) {
+            auto sync_client = std::make_unique<FakeAsrClient>();
+            sync_asr = sync_client.get();
+            return sync_client;
+        });
+    coordinator.Start();
+
+    ble_ptr->on_recording_available("5A74", 1);
+    assert(sync_asr != nullptr);
+    sync_asr->on_error("ASR timeout", "");
+
+    assert(ble_ptr->deleted_recording_ids.empty());
+    assert(ble_ptr->device_recordings.count(7) == 1);
+    const auto md = ReadFileText(TodayNotePath(notes_dir.path()));
+    assert(md.find("- 文本: （识别失败: ASR timeout）\n") != std::string::npos);
+    assert(md.find("- 来源: 离线录音（同步时间）\n") != std::string::npos);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".ogg") == 1);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".tmp") == 0);
+
+    const auto has_failure_notice = std::any_of(
+        ui.notifications.begin(), ui.notifications.end(),
+        [](const std::string& notification) {
+            return notification == "VoiceStick|离线录音识别失败，音频已保留";
+        });
+    assert(has_failure_notice);
+    assert(ui.notifications.back() == "VoiceStick|离线录音同步完成");
+}
+
+void TestCoordinatorRecordingSyncSkipsCorruptClip() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto corrupt = MakeRecordingClip(1, 1000, {ByteVector{1, 2}});
+    corrupt[0] = 'X';
+    ble_ptr->device_recordings[1] = corrupt;
+    ble_ptr->device_recordings[2] = MakeRecordingClip(2, 2000, {ByteVector{7, 8, 9}});
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeAsrClient* sync_asr = nullptr;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [&](const AppConfig&) {
+            auto sync_client = std::make_unique<FakeAsrClient>();
+            sync_asr = sync_client.get();
+            return sync_client;
+        });
+    coordinator.Start();
+
+    ble_ptr->on_recording_available("5A74", 2);
+    assert(sync_asr != nullptr);
+    sync_asr->on_final({"好的片段"});
+
+    assert(ble_ptr->deleted_recording_ids == std::vector<std::uint32_t>{2});
+    assert(ble_ptr->device_recordings.count(1) == 1);
+    const auto md = ReadFileText(TodayNotePath(notes_dir.path()));
+    assert(md.find("- 文本: 好的片段\n") != std::string::npos);
+    assert(md.find("识别失败") == std::string::npos);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".ogg") == 1);
+    assert(CountFilesWithExtension(notes_dir.path() / "audio", ".tmp") == 0);
+    assert(ui.notifications.back() == "VoiceStick|离线录音同步完成");
+}
+
+void TestCoordinatorRecordingSyncManualNotifications() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [](const AppConfig&) { return std::make_unique<FakeAsrClient>(); });
+    coordinator.Start();
+
+    coordinator.SyncRecordings("5A74");
+    assert(ui.notifications.back() == "VoiceStick|设备未连接，无法同步离线录音");
+
+    ble_ptr->connected_device_ids.insert("5A74");
+    coordinator.SyncRecordings("5A74");
+    assert(ui.notifications.back() == "VoiceStick|设备上没有离线录音");
+
+    ble_ptr->on_audio_frame("5A74", AudioStartFrame(1, 0, 1000));
+    coordinator.SyncRecordings("5A74");
+    assert(ui.notifications.back() == "VoiceStick|无法在录音进行中同步离线录音");
+}
+
+void TestCoordinatorAutoSyncStartsOnDeviceReady() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->announce_v2 = false;
+    ble_ptr->device_recordings[1] = MakeRecordingClip(1, 900, {ByteVector{1}});
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeAsrClient* sync_asr = nullptr;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [&](const AppConfig&) {
+            auto sync_client = std::make_unique<FakeAsrClient>();
+            sync_asr = sync_client.get();
+            return sync_client;
+        });
+    coordinator.Start();
+
+    ble_ptr->AnnounceV2("5A74", true, true, true);
+    assert(ble_ptr->list_calls == 1);
+    assert(sync_asr != nullptr);
+    sync_asr->on_final({"ready 时自动同步"});
+    assert(ble_ptr->deleted_recording_ids == std::vector<std::uint32_t>{1});
+    assert(ui.notifications.back() == "VoiceStick|离线录音同步完成");
+}
+
+void TestCoordinatorAutoSyncDisabledByConfig() {
+    ScopedTempDir notes_dir;
+    AppConfig config = AppConfig::Defaults();
+    config.notes_directory = notes_dir.path();
+    config.auto_sync_recordings = false;
+    auto ble = std::make_unique<FakeBleCentral>();
+    auto* ble_ptr = ble.get();
+    ble_ptr->announce_v2 = false;
+    ble_ptr->device_recordings[1] = MakeRecordingClip(1, 900, {ByteVector{1}});
+    ble_ptr->connected_device_ids.insert("5A74");
+    auto asr = std::make_unique<FakeAsrClient>();
+    FakeAsrClient* sync_asr = nullptr;
+    FakeUi ui;
+    FakeInputInjector input;
+    VoiceStickCoordinator coordinator(
+        config, std::move(ble), std::move(asr), &ui, &input,
+        [&](const AppConfig&) {
+            auto sync_client = std::make_unique<FakeAsrClient>();
+            sync_asr = sync_client.get();
+            return sync_client;
+        });
+    coordinator.Start();
+
+    ble_ptr->AnnounceV2("5A74", true, true, true);
+    assert(ble_ptr->list_calls == 0);
+    assert(sync_asr == nullptr);
+
+    ble_ptr->on_recording_available("5A74", 1);
+    assert(ble_ptr->list_calls == 0);
+    assert(sync_asr == nullptr);
+    assert(ui.notifications.empty());
+}
+
 } // namespace
 
 int main() {
@@ -1362,5 +1873,15 @@ int main() {
     TestCoordinatorShowsDetailedAsrStartError();
     TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError();
     TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError();
+    TestFileChunkFrameAndRecordingRpcParsing();
+    TestNotesWriter();
+    TestCoordinatorNotesOutputWritesMarkdown();
+    TestCoordinatorNotesOutputCancelsShortPressWithoutNote();
+    TestCoordinatorRecordingSyncHappyPath();
+    TestCoordinatorRecordingSyncAsrFailureKeepsAudio();
+    TestCoordinatorRecordingSyncSkipsCorruptClip();
+    TestCoordinatorRecordingSyncManualNotifications();
+    TestCoordinatorAutoSyncStartsOnDeviceReady();
+    TestCoordinatorAutoSyncDisabledByConfig();
     return 0;
 }

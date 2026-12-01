@@ -52,6 +52,16 @@ public:
     void RenewImu(const std::string& device_id, int lease_ms) override;
     void StopImu(const std::string& device_id) override;
     std::vector<std::string> ConnectedReadyDeviceIds() const override;
+    void ListRecordings(const std::string& device_id,
+                        std::function<void(bool ok, RecordingListResult list, std::string error)> completion) override;
+    void ReadRecording(const std::string& device_id,
+                       std::uint32_t recording_id,
+                       std::uint32_t offset,
+                       std::uint32_t length,
+                       std::function<void(bool ok, ByteVector data, std::string error)> completion) override;
+    void DeleteRecording(const std::string& device_id,
+                         std::uint32_t recording_id,
+                         std::function<void(bool ok, std::string error)> completion) override;
     void UpdateFirmware(ByteVector image,
                         const std::string& device_id,
                         std::function<void(FirmwareUpdateProgress)> progress,
@@ -63,6 +73,13 @@ public:
 
 private:
     using RpcCallback = std::function<void(std::optional<ControlRpcResponse>)>;
+
+    struct PendingRecordingRead {
+        std::uint32_t recording_id = 0;
+        std::uint32_t offset = 0;
+        std::uint32_t length = 0;
+        std::map<std::uint32_t, ByteVector> chunks;  // absolute clip offset -> payload
+    };
 
     struct DeviceSession {
         std::uint64_t bluetooth_address = 0;
@@ -92,6 +109,7 @@ private:
         std::uint8_t next_control_msg_id = 1;
         std::uint32_t next_rpc_id = 1;
         std::map<std::uint32_t, RpcCallback> pending_rpcs;
+        std::optional<PendingRecordingRead> pending_recording_read;
         std::optional<DeviceInfoResult> info;
         std::uint16_t input_stream_id = 0;
         std::uint16_t audio_in_stream_id = 0;
@@ -148,6 +166,7 @@ private:
                  std::chrono::milliseconds timeout = std::chrono::milliseconds(3000),
                  ControlUpdate update = ControlUpdate::kOrdered);
     void QueueLegacyFrames(std::shared_ptr<DeviceSession> session, std::vector<ByteVector> frames);
+    std::shared_ptr<DeviceSession> FindReadySession(const std::string& device_id);
     winrt::fire_and_forget PumpControlWrites(std::shared_ptr<DeviceSession> session);
     winrt::fire_and_forget RpcTimeoutAsync(std::shared_ptr<DeviceSession> session,
                                            std::uint32_t rpc_id,

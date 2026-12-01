@@ -14,9 +14,12 @@ Current scope:
 - Win32 tray app shell with overlay window.
 - Windows config at `%APPDATA%\VoiceStick\config.toml`.
 - Debug audio cache at `%LOCALAPPDATA%\VoiceStick\DebugAudio`.
+- Notes output at `%USERPROFILE%\Documents\voicestick` (configurable in Settings).
 - BLE advertisement scanning through C++/WinRT.
 - Core VoiceStick protocol parsing, Ogg Opus muxing, ASR binary framing, and coordinator state machine.
 - Tray menu **Send Confirmation** offers immediate paste, a 1, 2, 3, 5, 10, or 15 second countdown, or manual confirmation. Press the main button during the countdown to pause. In manual confirmation, edit the draft, then choose **Send** or press the main button. Choose **Cancel**, use the C3 side button, or shake a StickS3 or MagiClick 2P5 running firmware with motion support.
+- **Notes output mode**: use **Text Output** in the device menu to choose **Notes**. Each recording is appended to a per-day Markdown file (`yyyy-MM-dd.md`) in the notes directory with a timestamp, speaker, duration, transcript, and a link to the captured Ogg Opus audio under `audio\`. Nothing is pasted into the focused app in this mode.
+- **Offline recording sync**: StickS3 firmware with offline recording captures clips while disconnected from the host. After connecting, VoiceStick downloads the stored clips over BLE, transcribes them, appends them to the day's notes (marked as offline), and deletes them from the device only after the note is saved. Enable or disable automatic sync in Settings; the device menu offers **Sync Offline Recordings** for a manual run.
 - Text insertion uses the clipboard and `SendInput`. If the original app cannot be focused or the paste fails, the confirmation window keeps the draft and offers **Paste Here**.
 - Settings offers VoiceStick Cloud and OpenAI Realtime. Use **Text Output** in the device menu to choose Original, Refine, or a translation. VoiceStick Cloud uses the Cloud key for text processing. OpenAI Realtime uses the same OpenAI key for transcription and GPT-6 Luna text processing. Older Cloud relays can use the optional LLM fields in `config.toml`. A saved Volcengine provider selection migrates to VoiceStick Cloud and uses the Cloud key.
 - App self-update checks through WinSparkle, using the same appcast feed as the macOS Sparkle updater.

@@ -40,6 +40,7 @@ enum class OverlayPosition {
 enum class OutputTarget {
     kFocusedApp,
     kSubtitle,
+    kNotes,
 };
 
 enum class TextTransform {
@@ -96,10 +97,14 @@ struct AppConfig {
     bool auto_enter = true;
     bool debug_audio_cache = false;
     std::filesystem::path debug_audio_directory;
+    std::filesystem::path notes_directory;
+    std::string speaker_name;
+    bool auto_sync_recordings = true;
 
     static std::filesystem::path ConfigDirectory();
     static std::filesystem::path ConfigPath();
     static std::filesystem::path DefaultDebugAudioDirectory();
+    static std::filesystem::path DefaultNotesDirectory();
     static AppConfig Defaults();
     static AppConfig Load();
 

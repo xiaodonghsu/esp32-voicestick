@@ -37,7 +37,8 @@ constexpr UINT kMenuClickToTalk = 1010;
 constexpr UINT kMenuAutoEnter = 1011;
 constexpr UINT kMenuOutputFocusedApp = 1012;
 constexpr UINT kMenuOutputSubtitle = 1013;
-constexpr UINT kMenuConfirmationBase = 1014;
+constexpr UINT kMenuOutputNotes = 1015;
+constexpr UINT kMenuConfirmationBase = 1016;
 constexpr UINT kMenuForgetBase = 2100;
 constexpr UINT kMenuForgetEnd = 2199;
 constexpr UINT kMenuUpdateFirmwareBase = 2200;
@@ -50,6 +51,8 @@ constexpr UINT kMenuTranslationBase = 3400;
 constexpr UINT kMenuTranslationEnd = 5799;
 constexpr UINT kMenuCheckFirmwareBase = 5800;
 constexpr UINT kMenuCheckFirmwareEnd = 5899;
+constexpr UINT kMenuSyncRecordingsBase = 5900;
+constexpr UINT kMenuSyncRecordingsEnd = 5999;
 constexpr UINT kMenuOptionsPerDevice = 6;
 constexpr UINT kMenuTranslationsPerDevice = 24;
 
@@ -712,6 +715,10 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
             config_.default_output_profile.target = OutputTarget::kSubtitle;
             SaveInputOptions();
             return 0;
+        case kMenuOutputNotes:
+            config_.default_output_profile.target = OutputTarget::kNotes;
+            SaveInputOptions();
+            return 0;
         case kMenuSettings:
             ShowSettings();
             return 0;
@@ -765,6 +772,11 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
                 const std::size_t index = cmd - kMenuCheckFirmwareBase;
                 if (index < paired_device_ids_.size()) {
                     CheckDeviceFirmwareUpdates(paired_device_ids_[index]);
+                }
+            } else if (cmd >= kMenuSyncRecordingsBase && cmd <= kMenuSyncRecordingsEnd) {
+                const std::size_t index = cmd - kMenuSyncRecordingsBase;
+                if (index < paired_device_ids_.size() && coordinator_) {
+                    coordinator_->SyncRecordings(paired_device_ids_[index]);
                 }
             } else if (cmd >= kMenuThemeColorBase && cmd <= kMenuThemeColorEnd) {
                 const std::size_t offset = cmd - kMenuThemeColorBase;
@@ -1040,6 +1052,11 @@ void Win32App::ShowTrayMenu() {
         }
 
         AppendMenuW(submenu, MF_SEPARATOR, 0, nullptr);
+        if (info_it != device_info_map_.end() && info_it->second.offline_recording) {
+            AppendMenuW(submenu, MF_STRING, kMenuSyncRecordingsBase + static_cast<UINT>(i),
+                        L"Sync Offline Recordings");
+            AppendMenuW(submenu, MF_SEPARATOR, 0, nullptr);
+        }
         AppendMenuW(submenu, MF_STRING, kMenuForgetBase + static_cast<UINT>(i),
                     L"Forget This Device");
 
@@ -1067,6 +1084,10 @@ void Win32App::ShowTrayMenu() {
                 MF_STRING | (config_.default_output_profile.target == OutputTarget::kSubtitle ? MF_CHECKED : 0),
                 kMenuOutputSubtitle,
                 L"Subtitle");
+    AppendMenuW(output_menu,
+                MF_STRING | (config_.default_output_profile.target == OutputTarget::kNotes ? MF_CHECKED : 0),
+                kMenuOutputNotes,
+                L"Notes");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(output_menu), L"Output");
 
     HMENU confirmation_menu = CreatePopupMenu();

@@ -9,6 +9,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANG_AND_ID:C,MSVC>:/utf-8> $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
+endif()
 
 include(FetchContent)
 
@@ -53,6 +56,7 @@ add_library(voicestick_core
     src/log.cc
     src/ogg_crc.cc
     src/ogg_opus_muxer.cc
+    src/notes_writer.cc
     src/openai_realtime_protocol.cc
     src/voice_stick_coordinator.cc
 )

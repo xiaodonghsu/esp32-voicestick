@@ -6,11 +6,14 @@
 #include "debug_audio_recorder.h"
 #include "firmware_manifest.h"
 #include "llm_translation_client.h"
+#include "notes_writer.h"
 #include "ogg_opus_muxer.h"
 #include "../../shared/shake_detector.h"
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,6 +37,7 @@ struct DeviceInfo {
     std::string hardware;
     std::string firmware_version;
     std::optional<std::vector<std::string>> buttons;
+    bool offline_recording = false;
 };
 
 struct FirmwareUpdateProgress {
@@ -72,6 +76,17 @@ public:
     virtual void RenewImu(const std::string& device_id, int lease_ms) = 0;
     virtual void StopImu(const std::string& device_id) = 0;
     virtual std::vector<std::string> ConnectedReadyDeviceIds() const = 0;
+    // Offline recording transfer (firmware with offline_recording capability).
+    virtual void ListRecordings(const std::string& device_id,
+                                std::function<void(bool ok, RecordingListResult list, std::string error)> completion) {}
+    virtual void ReadRecording(const std::string& device_id,
+                               std::uint32_t recording_id,
+                               std::uint32_t offset,
+                               std::uint32_t length,
+                               std::function<void(bool ok, ByteVector data, std::string error)> completion) {}
+    virtual void DeleteRecording(const std::string& device_id,
+                                 std::uint32_t recording_id,
+                                 std::function<void(bool ok, std::string error)> completion) {}
     virtual void UpdateFirmware(ByteVector image,
                                 const std::string& device_id,
                                 std::function<void(FirmwareUpdateProgress)> progress,
@@ -92,6 +107,8 @@ public:
     std::function<void(std::string)> on_input_gap;
     std::function<void(std::string, AudioStreamFrame)> on_audio_frame;
     std::function<void(std::string, ImuStreamFrame)> on_imu_frame;
+    std::function<void(std::string, FileChunkFrame)> on_file_chunk;
+    std::function<void(std::string, std::uint32_t)> on_recording_available;
     std::function<void(std::string, std::uint16_t, std::string)> on_stream_closed;
 };
 
@@ -142,6 +159,7 @@ public:
                               const std::string& device_id,
                               OverlayThemeColor color) = 0;
     virtual void HideSubtitles() = 0;
+    virtual void ShowNotification(const std::string& title, const std::string& body) {}
 };
 
 class InputInjector {
@@ -192,6 +210,7 @@ public:
                                   std::function<void(FirmwareUpdateProgress)> progress,
                                   std::function<void(bool, std::string)> completion);
     void CancelFirmwareUpdate();
+    void SyncRecordings(const std::string& device_id);
 
 private:
     enum class PendingPasteKind {
@@ -250,6 +269,28 @@ private:
         bool finished_final_text = false;
         bool waiting_for_audio_end = false;
         std::uint64_t audio_end_wait_generation = 0;
+        // Notes output mode: stream the Ogg audio to the notes directory.
+        std::ofstream notes_audio_file;
+        std::string notes_audio_path;  // relative to the notes directory
+        std::chrono::system_clock::time_point capture_start_wall{};
+    };
+
+    struct RecordingSyncState {
+        std::string device_id;
+        bool manual = false;
+        std::vector<RecordingItem> queue;
+        std::uint32_t clip_id = 0;
+        std::uint32_t clip_size = 0;
+        std::uint32_t clip_duration_ms = 0;
+        std::uint32_t read_offset = 0;
+        bool header_parsed = false;
+        bool parse_failed = false;
+        ByteVector parse_buffer;
+        OggOpusMuxer muxer{16000, 1};
+        std::ofstream ogg_file;
+        std::filesystem::path ogg_tmp_path;
+        std::string ogg_relative_path;
+        std::chrono::system_clock::time_point clip_start_wall{};
     };
 
     void ConfigureAsrCallbacks();
@@ -344,6 +385,32 @@ private:
     OverlayThemeColor ThemeColorForDevice(const std::string& device_id) const;
     bool ShouldUseDefiniteSegments(const OutputProfile& profile) const;
     AsrSessionOptions SessionOptions(const OutputProfile& profile) const;
+    void HandleRecordingAvailable(const std::string& device_id, std::uint32_t count);
+    void StartRecordingSync(const std::string& device_id, bool manual);
+    void OnSyncRecordingList(bool ok, RecordingListResult list, std::string error);
+    void SyncNextRecording();
+    void ReadCurrentRecordingWindow(std::uint64_t clip_generation);
+    void OnSyncRecordingRead(std::uint64_t clip_generation, bool ok, ByteVector data, std::string error);
+    void FeedSyncClipBytes(const ByteVector& bytes);
+    void FinishSyncClipTransfer();
+    void StartSyncClipAsr();
+    void ConfigureRecordingSyncAsrCallbacks(std::uint64_t clip_generation);
+    void FinishSyncClip(std::uint64_t clip_generation, bool asr_ok,
+                        const std::string& text, const std::string& error);
+    void SkipSyncClip(const std::string& reason);
+    void CancelRecordingSync(std::string_view reason);
+    void AppendNoteEntry(const std::string& device_id,
+                         std::chrono::system_clock::time_point start_time,
+                         std::uint32_t duration_ms,
+                         const std::string& text,
+                         const OutputProfile& profile,
+                         bool offline,
+                         const std::string& audio_path);
+    void WriteNote(const NoteEntry& entry);
+    std::string ResolveSpeaker(const std::string& device_id) const;
+    std::string MakeNotesAudioName(const std::string& tag, const std::string& device_id) const;
+    bool OpenNotesAudioFile(std::ofstream& file, const std::filesystem::path& path, std::string* error);
+    void CloseNotesAudioFile(std::ofstream& file, bool keep, const std::string& relative_path);
 
     AppConfig config_;
     std::shared_ptr<BleCentral> ble_;
@@ -404,6 +471,14 @@ private:
     bool is_shutdown_ = false;
     std::map<std::pair<std::string, std::uint32_t>, std::unique_ptr<SubtitleCycle>> subtitle_cycles_;
     std::map<std::string, std::uint32_t> active_subtitle_sessions_;
+    // Notes output mode (main capture path); guarded by audio_mutex_.
+    std::ofstream notes_audio_file_;
+    std::string notes_audio_relative_path_;
+    std::chrono::system_clock::time_point notes_capture_start_wall_{};
+    // Offline recording sync pipeline.
+    std::optional<RecordingSyncState> recording_sync_;
+    std::shared_ptr<AsrClient> recording_sync_asr_;
+    std::uint64_t recording_sync_clip_generation_ = 0;
     static constexpr double kMinimumRecordingDurationSeconds = 0.5;
     static constexpr std::chrono::milliseconds kAudioEndTimeout{1000};
     static constexpr std::chrono::hours kFirmwareManifestCacheDuration{24};

@@ -9,6 +9,7 @@
 #include <array>
 #include <format>
 #include <chrono>
+#include <ctime>
 #include <utility>
 
 namespace voicestick {
@@ -17,6 +18,14 @@ namespace {
 
 void LogCoordinatorLine(const std::string& message) {
     LogCoordinator(message);
+}
+
+constexpr std::size_t kRecordingClipHeaderSize = 32;
+
+void WriteOggChunkToFile(std::ofstream& file, const ByteVector& chunk) {
+    if (chunk.empty()) return;
+    file.write(reinterpret_cast<const char*>(chunk.data()),
+               static_cast<std::streamsize>(chunk.size()));
 }
 
 bool IsFirmwareManifestCompatible(const DeviceFirmwareInfo& info, const FirmwareManifest& manifest) {
@@ -101,6 +110,9 @@ void VoiceStickCoordinator::Start() {
         std::erase_if(secondary_down_ms_, [&](const auto& entry) { return is_disconnected(entry.first); });
         std::erase_if(active_capture_utterance_, [&](const auto& entry) { return is_disconnected(entry.first); });
         std::erase_if(device_imu_caps_, [&](const auto& entry) { return is_disconnected(entry.first); });
+        if (recording_sync_ && is_disconnected(recording_sync_->device_id)) {
+            CancelRecordingSync("disconnected");
+        }
         if (shake_device_id_ && is_disconnected(*shake_device_id_)) {
             StopShakeConfirmation();
         }
@@ -158,6 +170,15 @@ void VoiceStickCoordinator::Start() {
         if (is_shutdown_) return;
         HandleStreamClosed(device_id, stream_id, reason);
     };
+    ble_->on_recording_available = [this](std::string device_id, std::uint32_t count) {
+        if (is_shutdown_) return;
+        auto handler = [this, device_id, count] {
+            if (is_shutdown_) return;
+            HandleRecordingAvailable(device_id, count);
+        };
+        if (post_to_ui_) post_to_ui_(std::move(handler));
+        else handler();
+    };
     ConfigureAsrCallbacks();
     ble_->Start();
     CheckFirmwareUpdates();
@@ -179,20 +200,28 @@ void VoiceStickCoordinator::Shutdown() {
     ble_->on_audio_frame = nullptr;
     ble_->on_imu_frame = nullptr;
     ble_->on_stream_closed = nullptr;
+    ble_->on_recording_available = nullptr;
     asr_->Cancel();
     for (auto& [_, cycle] : subtitle_cycles_) {
         if (cycle->asr) cycle->asr->Cancel();
         cycle->debug_audio_recorder.Discard();
+        CloseNotesAudioFile(cycle->notes_audio_file, false, cycle->notes_audio_path);
     }
     subtitle_cycles_.clear();
     active_subtitle_sessions_.clear();
     active_capture_utterance_.clear();
+    CancelRecordingSync("shutdown");
     ui_->HideSubtitles();
     FinishRecognitionCycle();
     active_session_id_.reset();
     active_device_id_.reset();
     pending_paste_state_ = {};
     debug_audio_recorder_.Discard();
+    {
+        std::lock_guard lock(audio_mutex_);
+        CloseNotesAudioFile(notes_audio_file_, false, notes_audio_relative_path_);
+        notes_audio_relative_path_.clear();
+    }
     ble_->Shutdown();
 }
 
@@ -205,6 +234,7 @@ void VoiceStickCoordinator::UpdateConfig(AppConfig config) {
         for (auto& [_, cycle] : subtitle_cycles_) {
             if (cycle->asr) cycle->asr->Cancel();
             cycle->debug_audio_recorder.Discard();
+            CloseNotesAudioFile(cycle->notes_audio_file, false, cycle->notes_audio_path);
         }
         subtitle_cycles_.clear();
         active_subtitle_sessions_.clear();
@@ -305,6 +335,11 @@ void VoiceStickCoordinator::RemovePairedDevice(const std::string& device_id) {
         debug_audio_recorder_.Discard();
         active_session_id_.reset();
         pending_paste_state_ = {};
+        {
+            std::lock_guard lock(audio_mutex_);
+            CloseNotesAudioFile(notes_audio_file_, false, notes_audio_relative_path_);
+            notes_audio_relative_path_.clear();
+        }
         FinishRecognitionCycle();
         EnterReady("forget_active_device");
     }
@@ -328,6 +363,9 @@ void VoiceStickCoordinator::UpdateFirmwareFromLatest(
     const std::string& device_id,
     std::function<void(FirmwareUpdateProgress)> progress,
     std::function<void(bool, std::string)> completion) {
+    if (recording_sync_ && recording_sync_->device_id == device_id) {
+        CancelRecordingSync("firmware_update");
+    }
     std::optional<FirmwareManifest> manifest;
     DeviceFirmwareInfo device_info;
     std::string validation_error;
@@ -501,7 +539,8 @@ void VoiceStickCoordinator::HandleDeviceInfo(const DeviceInfoResult& info, const
         } else {
             entry.buttons = info.buttons;
         }
-        device = DeviceInfo{device_id, entry.hardware, entry.current_version, entry.buttons};
+        device = DeviceInfo{device_id, entry.hardware, entry.current_version, entry.buttons,
+                            info.offline_recording};
     }
     ui_->SetDeviceInfo(device);
     if (!info.hardware.empty()) {
@@ -531,8 +570,11 @@ void VoiceStickCoordinator::HandleLegacyDeviceInfo(const LegacyDeviceInfo& info,
     }
 }
 
-void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult&, const std::string& device_id) {
+void VoiceStickCoordinator::HandleDeviceReady(const DeviceInfoResult& info, const std::string& device_id) {
     RestoreVoiceMode(device_id);
+    if (info.offline_recording && config_.auto_sync_recordings && !recording_sync_) {
+        StartRecordingSync(device_id, false);
+    }
 }
 
 void VoiceStickCoordinator::RestoreVoiceMode(const std::string& device_id) {
@@ -600,7 +642,8 @@ void VoiceStickCoordinator::HandleSecondaryButtonClick(const std::string& device
 }
 
 void VoiceStickCoordinator::HandlePrimaryButtonDown(std::uint32_t session_id, const std::string& device_id,
-                                                   std::uint32_t start_timestamp_ms) {
+                                                    std::uint32_t start_timestamp_ms) {
+    if (recording_sync_) CancelRecordingSync("capture_started");
     if (config_.default_output_profile.target == OutputTarget::kSubtitle) {
         HandleSubtitlePrimaryButtonDown(session_id, device_id, start_timestamp_ms);
         return;
@@ -629,6 +672,17 @@ void VoiceStickCoordinator::HandlePrimaryButtonDown(std::uint32_t session_id, co
         is_showing_asr_error_ = false;
         ogg_muxer_.Reset();
         debug_audio_recorder_.Start(device_id, session_id);
+        if (OutputProfileForDevice(device_id).target == OutputTarget::kNotes) {
+            notes_capture_start_wall_ = std::chrono::system_clock::now();
+            const auto name = MakeNotesAudioName(std::to_string(session_id), device_id);
+            notes_audio_relative_path_ = "audio/" + name + ".ogg";
+            std::string open_error;
+            if (!OpenNotesAudioFile(notes_audio_file_,
+                                    config_.notes_directory / "audio" / (name + ".ogg"), &open_error)) {
+                LogCoordinatorLine("notes audio open failed: " + open_error);
+                notes_audio_relative_path_.clear();
+            }
+        }
         SetSessionState(SessionState::kRecording, "primary_down");
     }
     ui_->ShowListening(OutputProfileForDevice(active_device_id_), active_device_id_);
@@ -698,6 +752,7 @@ void VoiceStickCoordinator::HandleAudioFrame(const AudioStreamFrame& frame, cons
     ++received_audio_frames_;
     auto ogg_chunk = ogg_muxer_.Append(frame.payload, frame.IsEnd());
     debug_audio_recorder_.Append(ogg_chunk);
+    if (notes_audio_file_.is_open()) WriteOggChunkToFile(notes_audio_file_, ogg_chunk);
     SendOrBufferOggChunk(
         ogg_chunk,
         frame.IsEnd(),
@@ -841,6 +896,7 @@ void VoiceStickCoordinator::HandleSubtitleAudioFrame(const AudioStreamFrame& fra
     ++cycle->received_audio_frames;
     auto ogg_chunk = cycle->ogg_muxer.Append(frame.payload, frame.IsEnd());
     cycle->debug_audio_recorder.Append(ogg_chunk);
+    if (cycle->notes_audio_file.is_open()) WriteOggChunkToFile(cycle->notes_audio_file, ogg_chunk);
     SendOrBufferSubtitleOggChunk(cycle, ogg_chunk, frame.IsEnd(),
                                  duration >= kMinimumRecordingDurationSeconds &&
                                      (!cycle->waiting_for_audio_end || frame.IsEnd()));
@@ -927,6 +983,7 @@ void VoiceStickCoordinator::SendSubtitleFinalOggChunkIfNeeded(const std::string&
     }
     auto final_chunk = cycle->ogg_muxer.Finish();
     cycle->debug_audio_recorder.Append(final_chunk);
+    if (cycle->notes_audio_file.is_open()) WriteOggChunkToFile(cycle->notes_audio_file, final_chunk);
     cycle->debug_audio_recorder.Finish();
     SendOrBufferSubtitleOggChunk(cycle, final_chunk, true, true);
     if (auto* updated = FindSubtitleCycle(device_id, session_id)) {
@@ -995,6 +1052,7 @@ void VoiceStickCoordinator::SendFinalOggChunkIfNeeded(double recording_duration_
     }
     auto final_chunk = ogg_muxer_.Finish();
     debug_audio_recorder_.Append(final_chunk);
+    if (notes_audio_file_.is_open()) WriteOggChunkToFile(notes_audio_file_, final_chunk);
     debug_audio_recorder_.Finish();
     active_session_id_.reset();
     EnterFinalizing("final_audio_sent");
@@ -1029,6 +1087,8 @@ bool VoiceStickCoordinator::StartAsrAndFlushBufferedChunks(bool last_chunk_is_fi
 }
 
 void VoiceStickCoordinator::CancelShortRecording() {
+    CloseNotesAudioFile(notes_audio_file_, false, notes_audio_relative_path_);
+    notes_audio_relative_path_.clear();
     active_session_id_.reset();
     asr_->Cancel();
     debug_audio_recorder_.Discard();
@@ -1049,6 +1109,25 @@ void VoiceStickCoordinator::FinishWithFinalText(const AsrFinalResult& final_resu
         pending_paste_state_ = {};
         FinishRecognitionCycle();
         EnterReady("subtitle_final_done");
+        return;
+    }
+    if (profile.target == OutputTarget::kNotes) {
+        const auto device_id = active_device_id_.value_or(std::string());
+        auto start_wall = notes_capture_start_wall_;
+        std::string audio_path;
+        std::uint32_t duration_ms = 0;
+        {
+            std::lock_guard lock(audio_mutex_);
+            duration_ms = static_cast<std::uint32_t>(capture_clock_.DurationWithoutEnd() * 1000.0 + 0.5);
+            audio_path = notes_audio_relative_path_;
+            CloseNotesAudioFile(notes_audio_file_, true, audio_path);
+            notes_audio_relative_path_.clear();
+        }
+        pending_paste_state_ = {};
+        FinishRecognitionCycle();
+        ui_->HideOverlay();
+        AppendNoteEntry(device_id, start_wall, duration_ms, text, profile, false, audio_path);
+        EnterReady("notes_final_done", false);
         return;
     }
     if (text.empty()) {
@@ -1103,6 +1182,16 @@ void VoiceStickCoordinator::FinishSubtitleCycleWithFinalText(const std::string& 
     it->second->finished_final_text = true;
     auto profile = OutputProfileForDevice(device_id);
     if (result.handled_by_cloud) profile.transform = TextTransform::kOriginal;
+    if (profile.target == OutputTarget::kNotes) {
+        const auto duration_ms = static_cast<std::uint32_t>(it->second->capture_clock.Duration() * 1000.0 + 0.5);
+        const auto start_wall = it->second->capture_start_wall;
+        std::string audio_path = it->second->notes_audio_path;
+        CloseNotesAudioFile(it->second->notes_audio_file, true, audio_path);
+        it->second->notes_audio_path.clear();
+        FinishSubtitleCycle(device_id, session_id, true);
+        AppendNoteEntry(device_id, start_wall, duration_ms, text, profile, false, audio_path);
+        return;
+    }
     if (!text.empty()) {
         ShowSubtitleText(text, profile, device_id, [this, device_id, session_id](bool did_show_subtitle) {
             FinishSubtitleCycle(
@@ -1124,6 +1213,8 @@ void VoiceStickCoordinator::FinishSubtitleCycleWithError(const std::string& devi
     LogCoordinatorLine("subtitle ASR error VS-" + device_id + ": " + message);
     if (it->second->asr) it->second->asr->Cancel();
     it->second->debug_audio_recorder.Discard();
+    CloseNotesAudioFile(it->second->notes_audio_file, false, it->second->notes_audio_path);
+    it->second->notes_audio_path.clear();
     CancelSubtitleAudioEndTimeout(it->second.get());
     ClearActiveSubtitleSession(device_id, session_id);
     if (!HasActiveSubtitleSession(device_id)) {
@@ -1141,6 +1232,8 @@ void VoiceStickCoordinator::CancelSubtitleCycle(const std::string& device_id, st
     LogCoordinatorLine("cancel subtitle cycle VS-" + device_id + " reason=" + std::string(reason));
     if (it->second->asr) it->second->asr->Cancel();
     it->second->debug_audio_recorder.Discard();
+    CloseNotesAudioFile(it->second->notes_audio_file, false, it->second->notes_audio_path);
+    it->second->notes_audio_path.clear();
     CancelSubtitleAudioEndTimeout(it->second.get());
     ClearActiveSubtitleSession(device_id, session_id);
     if (!HasActiveSubtitleSession(device_id)) {
@@ -1233,6 +1326,8 @@ void VoiceStickCoordinator::CancelSubtitleCyclesForDevice(const std::string& dev
         }
         if (it->second->asr) it->second->asr->Cancel();
         it->second->debug_audio_recorder.Discard();
+        CloseNotesAudioFile(it->second->notes_audio_file, false, it->second->notes_audio_path);
+        it->second->notes_audio_path.clear();
         CancelSubtitleAudioEndTimeout(it->second.get());
         it = subtitle_cycles_.erase(it);
     }
@@ -1441,6 +1536,11 @@ void VoiceStickCoordinator::CancelRecognitionInProgress() {
     active_session_id_.reset();
     asr_->Cancel();
     pending_paste_state_ = {};
+    {
+        std::lock_guard lock(audio_mutex_);
+        CloseNotesAudioFile(notes_audio_file_, false, notes_audio_relative_path_);
+        notes_audio_relative_path_.clear();
+    }
     FinishRecognitionCycle();
     EnterReady("cancel_recognition");
 }
@@ -1452,6 +1552,8 @@ void VoiceStickCoordinator::HandleDisconnectedCaptures() {
         if (!ble_->IsConnected(device_id)) {
             if (it->second->asr) it->second->asr->Cancel();
             it->second->debug_audio_recorder.Discard();
+            CloseNotesAudioFile(it->second->notes_audio_file, false, it->second->notes_audio_path);
+            it->second->notes_audio_path.clear();
             ui_->HideOverlay();
             active_subtitle_sessions_.erase(device_id);
             it = subtitle_cycles_.erase(it);
@@ -1791,6 +1893,412 @@ double VoiceStickCoordinator::CaptureClock::DurationWithoutEnd() const {
 double VoiceStickCoordinator::CaptureClock::ElapsedAt(std::uint32_t timestamp_ms) const {
     // The device clock wraps. An event stamped before START yields a negative interval.
     return static_cast<std::int32_t>(timestamp_ms - start_timestamp_ms_) / 1000.0;
+}
+
+void VoiceStickCoordinator::SyncRecordings(const std::string& device_id) {
+    StartRecordingSync(device_id, true);
+}
+
+void VoiceStickCoordinator::HandleRecordingAvailable(const std::string& device_id, std::uint32_t count) {
+    if (is_shutdown_ || count == 0 || recording_sync_) return;
+    if (!config_.auto_sync_recordings) return;
+    StartRecordingSync(device_id, false);
+}
+
+void VoiceStickCoordinator::StartRecordingSync(const std::string& device_id, bool manual) {
+    if (is_shutdown_ || recording_sync_) return;
+    if (session_state_ == SessionState::kRecording || session_state_ == SessionState::kFinalizing) {
+        if (manual) ui_->ShowNotification("VoiceStick", "无法在录音进行中同步离线录音");
+        return;
+    }
+    if (!ble_->IsConnected(device_id)) {
+        if (manual) ui_->ShowNotification("VoiceStick", "设备未连接，无法同步离线录音");
+        return;
+    }
+    recording_sync_.emplace();
+    recording_sync_->device_id = device_id;
+    recording_sync_->manual = manual;
+    LogCoordinatorLine("recording sync start VS-" + device_id + (manual ? " (manual)" : " (auto)"));
+    ble_->ListRecordings(device_id, [this, alive = alive_](bool ok, RecordingListResult list, std::string error) {
+        if (!alive->load() || is_shutdown_) return;
+        OnSyncRecordingList(ok, std::move(list), std::move(error));
+    });
+}
+
+void VoiceStickCoordinator::OnSyncRecordingList(bool ok, RecordingListResult list, std::string error) {
+    if (!recording_sync_) return;
+    if (!ok) {
+        const auto message = error.empty() ? std::string("recording.list failed") : std::move(error);
+        CancelRecordingSync("list_failed");
+        ui_->ShowNotification("VoiceStick", "同步离线录音失败: " + message);
+        return;
+    }
+    if (list.recordings.empty()) {
+        if (recording_sync_->manual) {
+            CancelRecordingSync("nothing_to_sync");
+            ui_->ShowNotification("VoiceStick", "设备上没有离线录音");
+            return;
+        }
+        CancelRecordingSync("nothing_to_sync");
+        return;
+    }
+    recording_sync_->queue = std::move(list.recordings);
+    ui_->ShowNotification("VoiceStick",
+                          "正在同步 " + std::to_string(recording_sync_->queue.size()) + " 段离线录音…");
+    SyncNextRecording();
+}
+
+void VoiceStickCoordinator::SyncNextRecording() {
+    if (!recording_sync_) return;
+    auto& sync = *recording_sync_;
+    if (sync.queue.empty()) {
+        const auto device_id = sync.device_id;
+        LogCoordinatorLine("recording sync done VS-" + device_id);
+        CancelRecordingSync("done");
+        ui_->ShowNotification("VoiceStick", "离线录音同步完成");
+        return;
+    }
+    if (!ble_->IsConnected(sync.device_id)) {
+        CancelRecordingSync("disconnected");
+        return;
+    }
+    const auto& item = sync.queue.front();
+    sync.clip_id = item.id;
+    sync.clip_size = item.size;
+    sync.clip_duration_ms = item.duration_ms;
+    sync.read_offset = 0;
+    sync.header_parsed = false;
+    sync.parse_failed = false;
+    sync.parse_buffer.clear();
+    sync.muxer.Reset();
+    sync.clip_start_wall = std::chrono::system_clock::now();
+    ++recording_sync_clip_generation_;
+    const auto generation = recording_sync_clip_generation_;
+    const auto name = MakeNotesAudioName("clip" + std::to_string(item.id), sync.device_id);
+    sync.ogg_relative_path = "audio/" + name + ".ogg";
+    sync.ogg_tmp_path = config_.notes_directory / "audio" / (name + ".ogg.tmp");
+    std::string open_error;
+    if (!OpenNotesAudioFile(sync.ogg_file, sync.ogg_tmp_path, &open_error)) {
+        LogCoordinatorLine("sync ogg open failed: " + open_error);
+        SkipSyncClip("ogg_open_failed");
+        return;
+    }
+    ReadCurrentRecordingWindow(generation);
+}
+
+void VoiceStickCoordinator::ReadCurrentRecordingWindow(std::uint64_t clip_generation) {
+    if (!recording_sync_ || clip_generation != recording_sync_clip_generation_) return;
+    auto& sync = *recording_sync_;
+    constexpr std::uint32_t kSyncReadWindowBytes = 8192;
+    if (sync.read_offset >= sync.clip_size) {
+        FinishSyncClipTransfer();
+        return;
+    }
+    const auto length = std::min(kSyncReadWindowBytes, sync.clip_size - sync.read_offset);
+    ble_->ReadRecording(sync.device_id, sync.clip_id, sync.read_offset, length,
+                        [this, alive = alive_, clip_generation](bool ok, ByteVector data, std::string error) {
+        if (!alive->load() || is_shutdown_) return;
+        OnSyncRecordingRead(clip_generation, ok, std::move(data), std::move(error));
+    });
+}
+
+void VoiceStickCoordinator::OnSyncRecordingRead(std::uint64_t clip_generation, bool ok, ByteVector data,
+                                                std::string error) {
+    if (!recording_sync_ || clip_generation != recording_sync_clip_generation_) return;
+    auto& sync = *recording_sync_;
+    if (!ok) {
+        LogCoordinatorLine("recording read failed VS-" + sync.device_id +
+                           " clip=" + std::to_string(sync.clip_id) + ": " + error);
+        SkipSyncClip("read_failed");
+        return;
+    }
+    FeedSyncClipBytes(data);
+    sync.read_offset += static_cast<std::uint32_t>(data.size());
+    if (sync.parse_failed) {
+        SkipSyncClip("parse_failed");
+        return;
+    }
+    if (sync.read_offset >= sync.clip_size) {
+        FinishSyncClipTransfer();
+        return;
+    }
+    ReadCurrentRecordingWindow(clip_generation);
+}
+
+void VoiceStickCoordinator::FeedSyncClipBytes(const ByteVector& bytes) {
+    if (!recording_sync_) return;
+    auto& sync = *recording_sync_;
+    sync.parse_buffer.insert(sync.parse_buffer.end(), bytes.begin(), bytes.end());
+    std::size_t consumed = 0;
+    if (!sync.header_parsed) {
+        if (sync.parse_buffer.size() < kRecordingClipHeaderSize) return;
+        const auto* header = sync.parse_buffer.data();
+        const bool magic_ok = header[0] == 'V' && header[1] == 'S' && header[2] == 'R' && header[3] == '1';
+        const auto header_size = ReadLe16(std::span<const std::uint8_t>(header + 6, 2));
+        const auto sample_rate = ReadLe16(std::span<const std::uint8_t>(header + 28, 2));
+        const auto channels = header[30];
+        if (!magic_ok || header_size < kRecordingClipHeaderSize || header_size > sync.clip_size ||
+            sample_rate != 16000 || channels != 1) {
+            sync.parse_failed = true;
+            return;
+        }
+        sync.header_parsed = true;
+        consumed = header_size;
+    }
+    while (!sync.parse_failed) {
+        if (sync.parse_buffer.size() - consumed < 2) break;
+        const auto packet_len = ReadLe16(std::span<const std::uint8_t>(sync.parse_buffer.data() + consumed, 2));
+        if (sync.parse_buffer.size() - consumed < 2u + packet_len) break;
+        auto ogg_chunk = sync.muxer.Append(
+            std::span<const std::uint8_t>(sync.parse_buffer.data() + consumed + 2, packet_len), false);
+        if (sync.ogg_file.is_open()) WriteOggChunkToFile(sync.ogg_file, ogg_chunk);
+        consumed += 2u + packet_len;
+    }
+    sync.parse_buffer.erase(sync.parse_buffer.begin(),
+                            sync.parse_buffer.begin() + static_cast<std::ptrdiff_t>(consumed));
+}
+
+void VoiceStickCoordinator::FinishSyncClipTransfer() {
+    if (!recording_sync_) return;
+    auto& sync = *recording_sync_;
+    if (sync.parse_failed) {
+        SkipSyncClip("parse_failed");
+        return;
+    }
+    auto final_chunk = sync.muxer.Finish();
+    if (sync.ogg_file.is_open()) {
+        WriteOggChunkToFile(sync.ogg_file, final_chunk);
+        sync.ogg_file.close();
+    }
+    if (sync.ogg_tmp_path.empty()) {
+        SkipSyncClip("no_tmp_file");
+        return;
+    }
+    std::error_code ec;
+    const auto final_path = config_.notes_directory / std::filesystem::path(sync.ogg_relative_path);
+    std::filesystem::rename(sync.ogg_tmp_path, final_path, ec);
+    if (ec) {
+        LogCoordinatorLine("sync ogg rename failed: " + ec.message());
+        SkipSyncClip("rename_failed");
+        return;
+    }
+    sync.ogg_tmp_path.clear();
+    StartSyncClipAsr();
+}
+
+void VoiceStickCoordinator::StartSyncClipAsr() {
+    if (!recording_sync_) return;
+    const auto generation = recording_sync_clip_generation_;
+    if (!asr_factory_) {
+        FinishSyncClip(generation, false, "", "ASR unavailable");
+        return;
+    }
+    recording_sync_asr_ = std::shared_ptr<AsrClient>(asr_factory_(config_));
+    const auto asr = recording_sync_asr_;
+    ConfigureRecordingSyncAsrCallbacks(generation);
+    AsrSessionOptions options;
+    options.hotwords = config_.asr_hotwords;
+    options.result_type = AsrResultType::kFull;
+    if (!asr->Start(options)) {
+        FinishSyncClip(generation, false, "", AsrStartFailureMessage(*asr));
+        return;
+    }
+    const auto ogg_path = config_.notes_directory / std::filesystem::path(recording_sync_->ogg_relative_path);
+    std::error_code ec;
+    const auto file_size = static_cast<std::uint32_t>(std::filesystem::file_size(ogg_path, ec));
+    if (ec || file_size == 0) {
+        FinishSyncClip(generation, false, "", "synced audio is empty");
+        return;
+    }
+    std::ifstream in(ogg_path, std::ios::binary);
+    if (!in) {
+        FinishSyncClip(generation, false, "", "cannot reopen synced audio");
+        return;
+    }
+    ByteVector buffer(4096);
+    std::uint32_t sent = 0;
+    while (sent < file_size) {
+        const auto want = std::min<std::uint32_t>(static_cast<std::uint32_t>(buffer.size()), file_size - sent);
+        in.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(want));
+        const auto got = static_cast<std::uint32_t>(in.gcount());
+        if (got == 0) break;
+        sent += got;
+        asr->SendOggOpusChunk(std::span<const std::uint8_t>(buffer.data(), got), sent >= file_size);
+        if (!recording_sync_ || recording_sync_clip_generation_ != generation) return;
+    }
+    if (sent < file_size && recording_sync_ && recording_sync_clip_generation_ == generation) {
+        FinishSyncClip(generation, false, "", "synced audio read failed");
+    }
+}
+
+void VoiceStickCoordinator::ConfigureRecordingSyncAsrCallbacks(std::uint64_t clip_generation) {
+    if (!recording_sync_asr_) return;
+    auto* asr = recording_sync_asr_.get();
+    asr->on_partial = nullptr;
+    asr->on_segment = nullptr;
+    asr->on_final = [this, alive = alive_, clip_generation](AsrFinalResult result) {
+        if (!alive->load() || is_shutdown_) return;
+        FinishSyncClip(clip_generation, true, result.text, {});
+    };
+    asr->on_error = [this, alive = alive_, clip_generation](std::string message, std::string) {
+        if (!alive->load() || is_shutdown_) return;
+        FinishSyncClip(clip_generation, false, "", message);
+    };
+}
+
+void VoiceStickCoordinator::FinishSyncClip(std::uint64_t clip_generation, bool asr_ok,
+                                           const std::string& text, const std::string& error) {
+    if (!recording_sync_ || clip_generation != recording_sync_clip_generation_) return;
+    auto& sync = *recording_sync_;
+    if (recording_sync_asr_) {
+        recording_sync_asr_->Cancel();
+        recording_sync_asr_.reset();
+    }
+    NoteEntry entry;
+    entry.start_time = sync.clip_start_wall;
+    entry.duration_ms = sync.clip_duration_ms;
+    entry.speaker = ResolveSpeaker(sync.device_id);
+    entry.text = asr_ok ? text : (error.empty() ? "（识别失败）" : "（识别失败: " + error + "）");
+    entry.device_id = sync.device_id;
+    entry.audio_path = sync.ogg_relative_path;
+    entry.offline = true;
+    std::string write_error;
+    const bool wrote = NotesWriter(config_.notes_directory.string()).AppendNote(entry, &write_error);
+    if (!wrote) {
+        LogCoordinatorLine("notes write failed: " + write_error);
+        ui_->ShowNotification("VoiceStick", "笔记保存失败: " + write_error);
+    } else if (!asr_ok) {
+        ui_->ShowNotification("VoiceStick", "离线录音识别失败，音频已保留");
+    }
+    sync.queue.erase(sync.queue.begin());
+    if (asr_ok && wrote) {
+        const auto device_id = sync.device_id;
+        const auto clip_id = sync.clip_id;
+        ble_->DeleteRecording(device_id, clip_id,
+                               [this, alive = alive_, clip_generation](bool ok, std::string error) {
+            if (!alive->load() || is_shutdown_) return;
+            if (!ok) LogCoordinatorLine("recording delete failed: " + error);
+            SyncNextRecording();
+        });
+    } else {
+        SyncNextRecording();
+    }
+}
+
+void VoiceStickCoordinator::SkipSyncClip(const std::string& reason) {
+    if (!recording_sync_) return;
+    auto& sync = *recording_sync_;
+    LogCoordinatorLine("skip recording clip " + std::to_string(sync.clip_id) + " reason=" + reason);
+    if (sync.ogg_file.is_open()) sync.ogg_file.close();
+    if (!sync.ogg_tmp_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(sync.ogg_tmp_path, ec);
+        sync.ogg_tmp_path.clear();
+    }
+    sync.ogg_relative_path.clear();
+    ++recording_sync_clip_generation_;
+    sync.queue.erase(sync.queue.begin());
+    SyncNextRecording();
+}
+
+void VoiceStickCoordinator::CancelRecordingSync(std::string_view reason) {
+    if (!recording_sync_) return;
+    LogCoordinatorLine("recording sync stop VS-" + recording_sync_->device_id +
+                       " reason=" + std::string(reason));
+    ++recording_sync_clip_generation_;
+    if (recording_sync_asr_) {
+        recording_sync_asr_->Cancel();
+        recording_sync_asr_.reset();
+    }
+    if (recording_sync_->ogg_file.is_open()) recording_sync_->ogg_file.close();
+    if (!recording_sync_->ogg_tmp_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(recording_sync_->ogg_tmp_path, ec);
+    }
+    recording_sync_.reset();
+}
+
+void VoiceStickCoordinator::AppendNoteEntry(const std::string& device_id,
+                                            std::chrono::system_clock::time_point start_time,
+                                            std::uint32_t duration_ms,
+                                            const std::string& text,
+                                            const OutputProfile& profile,
+                                            bool offline,
+                                            const std::string& audio_path) {
+    auto build_and_write = [this, device_id, start_time, duration_ms, text, offline, audio_path](
+                               std::string final_text) {
+        NoteEntry entry;
+        entry.start_time = start_time;
+        entry.duration_ms = duration_ms;
+        entry.speaker = ResolveSpeaker(device_id);
+        entry.text = std::move(final_text);
+        entry.device_id = device_id;
+        entry.audio_path = audio_path;
+        entry.offline = offline;
+        WriteNote(entry);
+    };
+    if (text.empty() || profile.transform == TextTransform::kOriginal) {
+        build_and_write(text);
+        return;
+    }
+    TransformText(text, profile,
+                  [this, alive = alive_, text, build_and_write = std::move(build_and_write)]
+                  (bool ok, std::string result) mutable {
+        if (!alive->load() || is_shutdown_) return;
+        build_and_write(ok ? std::move(result) : text);
+    });
+}
+
+void VoiceStickCoordinator::WriteNote(const NoteEntry& entry) {
+    std::string error;
+    NotesWriter writer(config_.notes_directory.string());
+    if (writer.AppendNote(entry, &error)) {
+        ui_->ShowNotification("VoiceStick", "笔记已保存");
+    } else {
+        LogCoordinatorLine("notes write failed: " + error);
+        ui_->ShowNotification("VoiceStick", "笔记保存失败: " + error);
+    }
+}
+
+std::string VoiceStickCoordinator::ResolveSpeaker(const std::string& device_id) const {
+    if (!config_.speaker_name.empty()) return config_.speaker_name;
+    const auto device = NotesWriter::FormatDeviceId(device_id);
+    return device.empty() ? std::string("VoiceStick") : device;
+}
+
+std::string VoiceStickCoordinator::MakeNotesAudioName(const std::string& tag,
+                                                      const std::string& device_id) const {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_value{};
+    localtime_s(&tm_value, &t);
+    char stamp[24]{};
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &tm_value);
+    auto device = NotesWriter::FormatDeviceId(device_id);
+    if (device.empty()) device = "VS";
+    return std::string(stamp) + "_" + tag + "_" + device;
+}
+
+bool VoiceStickCoordinator::OpenNotesAudioFile(std::ofstream& file, const std::filesystem::path& path,
+                                               std::string* error) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    file.open(path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        if (error) *error = "cannot open " + path.string();
+        return false;
+    }
+    return true;
+}
+
+void VoiceStickCoordinator::CloseNotesAudioFile(std::ofstream& file, bool keep,
+                                                const std::string& relative_path) {
+    if (!file.is_open()) return;
+    file.close();
+    if (!keep && !relative_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(config_.notes_directory / std::filesystem::path(relative_path), ec);
+    }
 }
 
 } // namespace voicestick

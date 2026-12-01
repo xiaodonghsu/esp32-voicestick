@@ -43,6 +43,31 @@ struct InputStreamFrame {
     std::uint32_t buttons_mask = 0;
 };
 
+struct FileChunkFrame {
+    std::uint32_t file_id = 0;
+    std::uint32_t chunk_seq = 0;
+    std::uint32_t offset = 0;
+    ByteVector payload;
+};
+
+struct RecordingItem {
+    std::uint32_t id = 0;
+    std::uint32_t size = 0;
+    std::uint32_t duration_ms = 0;
+    std::string source;
+};
+
+struct RecordingListResult {
+    std::uint32_t total = 0;
+    std::vector<RecordingItem> recordings;
+};
+
+struct RecordingReadResult {
+    std::uint32_t recording_id = 0;
+    std::uint32_t sent = 0;
+    bool eof = false;
+};
+
 struct DeviceBatteryStatus {
     std::uint32_t percent = 0;
     bool charging = false;
@@ -69,6 +94,7 @@ struct DeviceInfoResult {
     std::string output_kind;
     bool supports_breathe = false;
     bool supports_voice_nop = false;
+    bool offline_recording = false;
 
     std::string DisplayFormat() const {
         if (output_kind.empty() && (hardware == "stick_s3" || hardware == "m5stack_stick_s3" || hardware == "magiclick_2p5"))
@@ -95,6 +121,8 @@ struct ControlRpcResponse {
     std::optional<std::uint16_t> stream_id;
     std::optional<std::uint32_t> buttons_mask;
     std::optional<DeviceInfoResult> device_info;
+    std::optional<RecordingListResult> recording_list;
+    std::optional<RecordingReadResult> recording_read;
 };
 
 struct ControlEvent {
@@ -102,6 +130,7 @@ struct ControlEvent {
     std::optional<DeviceBatteryStatus> battery;
     std::optional<std::uint16_t> stream_id;
     std::string reason;
+    std::optional<std::uint32_t> recording_count;
 };
 
 struct ControlMessage {
@@ -163,6 +192,7 @@ public:
     static constexpr std::uint8_t type_audio_out = 0x02;
     static constexpr std::uint8_t type_imu = 0x03;
     static constexpr std::uint8_t type_input = 0x04;
+    static constexpr std::uint8_t type_file = 0x05;
     static constexpr std::uint8_t type_control_json = 0x10;
     static constexpr std::uint8_t type_control_chunk = 0x1F;
 
@@ -175,6 +205,7 @@ public:
     static std::optional<AudioStreamFrame> ParseAudioStreamFrame(std::span<const std::uint8_t> data);
     static std::optional<ImuStreamFrame> ParseImuStreamFrame(std::span<const std::uint8_t> data);
     static std::optional<InputStreamFrame> ParseInputStreamFrame(std::span<const std::uint8_t> data);
+    static std::optional<FileChunkFrame> ParseFileChunkFrame(std::span<const std::uint8_t> data);
     static std::optional<LegacyDeviceInfo> ParseLegacyDeviceInfo(std::span<const std::uint8_t> data);
     static std::optional<ControlMessage> ParseControlMessage(std::string_view json);
     static std::optional<FirmwareOtaStateEvent> ParseFirmwareOtaStateEvent(std::span<const std::uint8_t> data);
@@ -192,6 +223,10 @@ public:
     static std::string RpcStreamRenew(std::uint32_t id, std::uint16_t stream_id, int lease_ms);
     static std::string RpcStreamStop(std::uint32_t id, std::uint16_t stream_id);
     static std::string RpcNopWindow(std::uint32_t id, unsigned interval_ms, unsigned lease_ms);
+    static std::string RpcRecordingList(std::uint32_t id, std::uint32_t offset, std::uint32_t limit);
+    static std::string RpcRecordingRead(std::uint32_t id, std::uint32_t recording_id,
+                                        std::uint32_t offset, std::uint32_t length);
+    static std::string RpcRecordingDelete(std::uint32_t id, std::uint32_t recording_id);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();

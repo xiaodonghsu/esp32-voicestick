@@ -185,6 +185,9 @@ INT_PTR SettingsDialog::HandleMessage(UINT message, WPARAM w_param, LPARAM l_par
         case kIdChooseDir:
             ChooseDebugDirectory();
             return TRUE;
+        case kIdChooseNotesDir:
+            ChooseNotesDirectory();
+            return TRUE;
         case kIdOpenConfigFolder: {
             const auto path = AppConfig::ConfigDirectory();
             std::error_code error;
@@ -243,6 +246,9 @@ INT_PTR SettingsDialog::HandleMessage(UINT message, WPARAM w_param, LPARAM l_par
         hotwords_edit_ = nullptr;
         debug_audio_check_ = nullptr;
         debug_dir_edit_ = nullptr;
+        speaker_name_edit_ = nullptr;
+        notes_dir_edit_ = nullptr;
+        auto_sync_check_ = nullptr;
         all_controls_.clear();
         label_controls_.clear();
         return TRUE;
@@ -300,6 +306,9 @@ void SettingsDialog::DestroyControls() {
     hotwords_edit_ = nullptr;
     debug_audio_check_ = nullptr;
     debug_dir_edit_ = nullptr;
+    speaker_name_edit_ = nullptr;
+    notes_dir_edit_ = nullptr;
+    auto_sync_check_ = nullptr;
     if (ui_font_) {
         DeleteObject(ui_font_);
         ui_font_ = nullptr;
@@ -362,11 +371,32 @@ void SettingsDialog::BuildControls() {
     y += row_h + Dp(10);
 
     remember_label(CreateLabel(hwnd_, L"Audio Folder:", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+                                Dp(20), instance_));
     debug_dir_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w - Dp(80),
-                                          Dp(24), kIdDebugDirEdit, instance_, ES_READONLY));
+                                           Dp(24), kIdDebugDirEdit, instance_, ES_READONLY));
     remember(CreateButton(hwnd_, L"Browse...", ctrl_x + ctrl_w - Dp(75), y,
-                          Dp(75), Dp(24), kIdChooseDir, instance_));
+                           Dp(75), Dp(24), kIdChooseDir, instance_));
+    y += row_h + Dp(10);
+
+    remember_label(CreateLabel(hwnd_, L"Speaker:", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
+    speaker_name_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
+                                             kIdSpeakerNameEdit, instance_));
+    y += row_h + Dp(10);
+
+    remember_label(CreateLabel(hwnd_, L"Notes Folder:", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
+    notes_dir_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w - Dp(80),
+                                          Dp(24), kIdNotesDirEdit, instance_, ES_READONLY));
+    remember(CreateButton(hwnd_, L"Browse...", ctrl_x + ctrl_w - Dp(75), y,
+                           Dp(75), Dp(24), kIdChooseNotesDir, instance_));
+    y += row_h + Dp(10);
+
+    remember_label(CreateLabel(hwnd_, L"Recordings:", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
+    auto_sync_check_ = remember(CreateButton(hwnd_, L"Automatically sync offline recordings",
+                                             ctrl_x, y, ctrl_w, Dp(22), kIdAutoSync, instance_,
+                                             BS_AUTOCHECKBOX));
     y += row_h + Dp(20);
 
     const int btn_w = Dp(80);
@@ -392,6 +422,10 @@ void SettingsDialog::LoadConfigIntoControls() {
     SendMessageW(debug_audio_check_, BM_SETCHECK, config_.debug_audio_cache ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(debug_dir_edit_, config_.debug_audio_directory.c_str());
 
+    SetWindowTextW(speaker_name_edit_, Utf16(config_.speaker_name).c_str());
+    SetWindowTextW(notes_dir_edit_, config_.notes_directory.c_str());
+    SendMessageW(auto_sync_check_, BM_SETCHECK, config_.auto_sync_recordings ? BST_CHECKED : BST_UNCHECKED, 0);
+
     UpdateProviderVisibility();
 }
 
@@ -407,6 +441,11 @@ void SettingsDialog::SaveSettings() {
 
     auto dir = GetWindowText(debug_dir_edit_);
     if (!dir.empty()) updated.debug_audio_directory = dir;
+
+    updated.speaker_name = Utf8(GetWindowText(speaker_name_edit_));
+    auto notes_dir = GetWindowText(notes_dir_edit_);
+    if (!notes_dir.empty()) updated.notes_directory = notes_dir;
+    updated.auto_sync_recordings = SendMessageW(auto_sync_check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
     try {
         updated.Save();
@@ -473,7 +512,7 @@ void SettingsDialog::ApplyTrialApiKey() {
     UpdateProviderVisibility();
 }
 
-void SettingsDialog::ChooseDebugDirectory() {
+void SettingsDialog::PickFolderInto(HWND edit) {
     IFileDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
                                 IID_IFileDialog, reinterpret_cast<void**>(&dialog)))) {
@@ -481,7 +520,7 @@ void SettingsDialog::ChooseDebugDirectory() {
     }
     dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
 
-    auto current_dir = GetWindowText(debug_dir_edit_);
+    auto current_dir = GetWindowText(edit);
     if (!current_dir.empty()) {
         IShellItem* folder = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(current_dir.c_str(), nullptr,
@@ -496,13 +535,21 @@ void SettingsDialog::ChooseDebugDirectory() {
         if (SUCCEEDED(dialog->GetResult(&result))) {
             PWSTR path = nullptr;
             if (SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                SetWindowTextW(debug_dir_edit_, path);
+                SetWindowTextW(edit, path);
                 CoTaskMemFree(path);
             }
             result->Release();
         }
     }
     dialog->Release();
+}
+
+void SettingsDialog::ChooseDebugDirectory() {
+    PickFolderInto(debug_dir_edit_);
+}
+
+void SettingsDialog::ChooseNotesDirectory() {
+    PickFolderInto(notes_dir_edit_);
 }
 
 bool SettingsDialog::IsLabelControl(HWND control) const {

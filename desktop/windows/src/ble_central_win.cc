@@ -1398,6 +1398,23 @@ winrt::fire_and_forget BleCentralWin::ConnectDeviceAsync(std::uint64_t bluetooth
                         if (!current) return;
                         HandleInputFrame(device_id, current, f);
                     });
+                } else if (type == BleProtocol::type_file) {
+                    auto frame = BleProtocol::ParseFileChunkFrame(bytes);
+                    if (!frame) return;
+                    {
+                        const auto current = weak_session.lock();
+                        if (current) {
+                            std::lock_guard lock(mutex_);
+                            if (current->pending_recording_read &&
+                                current->pending_recording_read->recording_id == frame->file_id) {
+                                auto& chunks = current->pending_recording_read->chunks;
+                                chunks[frame->offset] = std::move(frame->payload);
+                            }
+                        }
+                    }
+                    DispatchToUiThread([this, device_id, f = std::move(*frame)]() {
+                        if (on_file_chunk) on_file_chunk(device_id, f);
+                    });
                 }
             });
         session->control_tx_value_changed_token = session->control_tx_characteristic.ValueChanged(
@@ -1685,6 +1702,148 @@ void BleCentralWin::QueueLegacyFrames(std::shared_ptr<DeviceSession> session, st
     PumpControlWrites(session);
 }
 
+std::shared_ptr<BleCentralWin::DeviceSession> BleCentralWin::FindReadySession(
+    const std::string& device_id) {
+    std::lock_guard lock(mutex_);
+    auto it = sessions_by_device_id_.find(device_id);
+    if (it == sessions_by_device_id_.end()) return nullptr;
+    const auto session = it->second;
+    return session && session->ready ? session : nullptr;
+}
+
+void BleCentralWin::ListRecordings(const std::string& device_id,
+                                   std::function<void(bool ok, RecordingListResult list, std::string error)> completion) {
+    const auto session = FindReadySession(device_id);
+    if (!session) {
+        if (completion) completion(false, {}, "device not connected");
+        return;
+    }
+    constexpr std::uint32_t kPageLimit = 12;  // matches firmware RECORDING_LIST_MAX_ITEMS
+    // The pager keeps itself alive across the async page chain.
+    auto pager = std::make_shared<std::function<void(std::uint32_t)>>();
+    *pager = [this, device_id, session, pager, completion,
+              collected = std::make_shared<RecordingListResult>()](std::uint32_t offset) mutable {
+        SendRpc(device_id, session, [offset](std::uint32_t rpc_id) {
+            return BleProtocol::RpcRecordingList(rpc_id, offset, kPageLimit);
+        }, [this, device_id, session, pager, completion, collected, offset](std::optional<ControlRpcResponse> resp) mutable {
+            if (!resp || resp->is_error || !resp->recording_list) {
+                if (completion) {
+                    completion(false, {}, resp
+                        ? resp->error_code + ": " + resp->error_message
+                        : std::string("recording.list timeout"));
+                }
+                return;
+            }
+            const auto& page = *resp->recording_list;
+            collected->total = page.total;
+            for (const auto& item : page.recordings) collected->recordings.push_back(item);
+            const std::uint32_t next_offset = offset + static_cast<std::uint32_t>(page.recordings.size());
+            if (page.recordings.empty() || next_offset >= page.total || next_offset >= 1000) {
+                if (completion) completion(true, *collected, {});
+                return;
+            }
+            (*pager)(next_offset);
+        });
+    };
+    (*pager)(0);
+}
+
+void BleCentralWin::ReadRecording(const std::string& device_id,
+                                  std::uint32_t recording_id,
+                                  std::uint32_t offset,
+                                  std::uint32_t length,
+                                  std::function<void(bool ok, ByteVector data, std::string error)> completion) {
+    const auto session = FindReadySession(device_id);
+    if (!session) {
+        if (completion) completion(false, {}, "device not connected");
+        return;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (session->pending_recording_read) {
+            if (completion) completion(false, {}, "recording.read already in progress");
+            return;
+        }
+        session->pending_recording_read = PendingRecordingRead{recording_id, offset, length, {}};
+    }
+    SendRpc(device_id, session,
+            [recording_id, offset, length](std::uint32_t rpc_id) {
+                return BleProtocol::RpcRecordingRead(rpc_id, recording_id, offset, length);
+            },
+            [this, device_id, session, recording_id, offset, completion](std::optional<ControlRpcResponse> resp) mutable {
+                PendingRecordingRead pending;
+                {
+                    std::lock_guard lock(mutex_);
+                    if (session->pending_recording_read &&
+                        session->pending_recording_read->recording_id == recording_id) {
+                        pending = std::move(*session->pending_recording_read);
+                        session->pending_recording_read.reset();
+                    }
+                }
+                if (!completion) return;
+                if (!resp) {
+                    completion(false, {}, "recording.read timeout");
+                    return;
+                }
+                if (resp->is_error) {
+                    completion(false, {}, resp->error_code + ": " + resp->error_message);
+                    return;
+                }
+                const auto& read = resp->recording_read;
+                if (!read || read->recording_id != recording_id) {
+                    completion(false, {}, "malformed recording.read response");
+                    return;
+                }
+                ByteVector data;
+                data.reserve(read->sent);
+                std::uint32_t expected = offset;
+                for (const auto& [chunk_offset, payload] : pending.chunks) {
+                    if (chunk_offset > expected) {
+                        completion(false, {}, "gap in recording file chunks");
+                        return;
+                    }
+                    const std::uint32_t skip = expected - chunk_offset;
+                    if (skip >= payload.size()) continue;
+                    data.insert(data.end(), payload.begin() + skip, payload.end());
+                    expected = chunk_offset + static_cast<std::uint32_t>(payload.size());
+                    if (data.size() >= read->sent) break;
+                }
+                if (data.size() < read->sent) {
+                    completion(false, {}, "incomplete recording file chunks");
+                    return;
+                }
+                data.resize(read->sent);
+                completion(true, std::move(data), {});
+            },
+            std::chrono::milliseconds(8000));
+}
+
+void BleCentralWin::DeleteRecording(const std::string& device_id,
+                                    std::uint32_t recording_id,
+                                    std::function<void(bool ok, std::string error)> completion) {
+    const auto session = FindReadySession(device_id);
+    if (!session) {
+        if (completion) completion(false, "device not connected");
+        return;
+    }
+    SendRpc(device_id, session,
+            [recording_id](std::uint32_t rpc_id) {
+                return BleProtocol::RpcRecordingDelete(rpc_id, recording_id);
+            },
+            [completion](std::optional<ControlRpcResponse> resp) mutable {
+                if (!completion) return;
+                if (!resp) {
+                    completion(false, "recording.delete timeout");
+                    return;
+                }
+                if (resp->is_error) {
+                    completion(false, resp->error_code + ": " + resp->error_message);
+                    return;
+                }
+                completion(true, {});
+            });
+}
+
 winrt::fire_and_forget BleCentralWin::PumpControlWrites(std::shared_ptr<DeviceSession> session) {
     auto lifetime = shared_from_this();
     {
@@ -1765,6 +1924,8 @@ void BleCentralWin::HandleControlMessage(const std::string& device_id,
     const auto& ev = message.control_event;
     if (ev.event == "battery.changed" && ev.battery) {
         if (on_battery_changed) on_battery_changed(device_id, *ev.battery);
+    } else if (ev.event == "recording.available" && ev.recording_count) {
+        if (on_recording_available) on_recording_available(device_id, *ev.recording_count);
     } else if (ev.event == "stream.closed" && ev.stream_id) {
         {
             std::lock_guard lock(mutex_);

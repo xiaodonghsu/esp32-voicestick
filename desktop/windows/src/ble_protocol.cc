@@ -142,6 +142,7 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
         const auto lease = ble_json::Unsigned<unsigned>(window, "max_lease_ms");
         info.supports_voice_nop = min && max && lease && *min <= 300 && *max >= 300 && *lease >= 5000;
     }
+    info.offline_recording = ble_json::ChildObject(result, "offline_recording") != nullptr;
     info.has_display = ble_json::ChildObject(result, "display") != nullptr;
     if (const auto* battery = ble_json::ChildObject(result, "battery")) {
         info.battery = ParseBatteryObject(battery);
@@ -278,6 +279,23 @@ std::optional<InputStreamFrame> BleProtocol::ParseInputStreamFrame(std::span<con
     return frame;
 }
 
+std::optional<FileChunkFrame> BleProtocol::ParseFileChunkFrame(std::span<const std::uint8_t> data) {
+    // { u8 version=2; u8 type=0x05; u16 payload_len=12+len; u32 file_id;
+    //   u32 chunk_seq; u32 offset; u8 data[len]; }
+    if (data.size() < 16 || data[0] != protocol_version || data[1] != type_file) {
+        return std::nullopt;
+    }
+    const std::uint16_t payload_len = ReadLe16(data.subspan(2, 2));
+    if (payload_len < 12 || data.size() < 4u + payload_len) return std::nullopt;
+    FileChunkFrame frame;
+    frame.file_id = ReadLe32(data.subspan(4, 4));
+    frame.chunk_seq = ReadLe32(data.subspan(8, 4));
+    frame.offset = ReadLe32(data.subspan(12, 4));
+    const auto payload = data.subspan(16, payload_len - 12);
+    frame.payload.assign(payload.begin(), payload.end());
+    return frame;
+}
+
 std::optional<LegacyDeviceInfo> BleProtocol::ParseLegacyDeviceInfo(std::span<const std::uint8_t> data) {
     if (data.size() < 4 || data[0] != 1 || data[1] != 0x10) return std::nullopt;
     const std::uint16_t payload_len = ReadLe16(data.subspan(2, 2));
@@ -319,6 +337,29 @@ std::optional<ControlMessage> BleProtocol::ParseControlMessage(std::string_view 
             msg.rpc_response.stream_id = ble_json::Unsigned<std::uint16_t>(result, "stream_id");
             msg.rpc_response.buttons_mask = ble_json::Unsigned<std::uint32_t>(result, "buttons_mask");
             msg.rpc_response.device_info = ParseDeviceInfoResult(result);
+            if (const auto* recordings = ble_json::ChildArray(result, "recordings")) {
+                RecordingListResult list;
+                list.total = ble_json::Unsigned<std::uint32_t>(result, "total").value_or(0);
+                for (const cJSON* item = recordings->child; item; item = item->next) {
+                    const auto id = ble_json::Unsigned<std::uint32_t>(item, "id");
+                    if (!id) continue;
+                    RecordingItem recording;
+                    recording.id = *id;
+                    recording.size = ble_json::Unsigned<std::uint32_t>(item, "size").value_or(0);
+                    recording.duration_ms = ble_json::Unsigned<std::uint32_t>(item, "duration_ms").value_or(0);
+                    recording.source = ble_json::String(item, "source");
+                    list.recordings.push_back(std::move(recording));
+                }
+                msg.rpc_response.recording_list = std::move(list);
+            }
+            if (ble_json::Unsigned<std::uint32_t>(result, "recording_id") &&
+                ble_json::Unsigned<std::uint32_t>(result, "sent")) {
+                RecordingReadResult read;
+                read.recording_id = *ble_json::Unsigned<std::uint32_t>(result, "recording_id");
+                read.sent = *ble_json::Unsigned<std::uint32_t>(result, "sent");
+                read.eof = ble_json::Bool(result, "eof").value_or(false);
+                msg.rpc_response.recording_read = read;
+            }
             return msg;
         }
         return std::nullopt;
@@ -339,6 +380,11 @@ std::optional<ControlMessage> BleProtocol::ParseControlMessage(std::string_view 
             if (!stream_id) return std::nullopt;
             msg.control_event.stream_id = stream_id;
             msg.control_event.reason = ble_json::String(data, "reason");
+        } else if (event_name == "recording.available") {
+            if (!data) return std::nullopt;
+            const auto count = ble_json::Unsigned<std::uint32_t>(data, "count");
+            if (!count) return std::nullopt;
+            msg.control_event.recording_count = count;
         }
         return msg;
     }
@@ -456,6 +502,26 @@ std::string BleProtocol::RpcNopWindow(std::uint32_t id, unsigned interval_ms, un
     std::string params = "\"lease_ms\":" + std::to_string(lease_ms);
     if (lease_ms) params += ",\"interval_ms\":" + std::to_string(interval_ms);
     return "{\"id\":" + std::to_string(id) + ",\"method\":\"link.set_nop_window\",\"params\":{" + params + "}}";
+}
+
+std::string BleProtocol::RpcRecordingList(std::uint32_t id, std::uint32_t offset, std::uint32_t limit) {
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"recording.list\",\"params\":{\"offset\":" + std::to_string(offset) +
+           ",\"limit\":" + std::to_string(limit) + "}}";
+}
+
+std::string BleProtocol::RpcRecordingRead(std::uint32_t id, std::uint32_t recording_id,
+                                          std::uint32_t offset, std::uint32_t length) {
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"recording.read\",\"params\":{\"recording_id\":" +
+           std::to_string(recording_id) + ",\"offset\":" + std::to_string(offset) +
+           ",\"length\":" + std::to_string(length) + "}}";
+}
+
+std::string BleProtocol::RpcRecordingDelete(std::uint32_t id, std::uint32_t recording_id) {
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"recording.delete\",\"params\":{\"recording_id\":" +
+           std::to_string(recording_id) + "}}";
 }
 
 std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text,

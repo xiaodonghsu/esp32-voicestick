@@ -31,6 +31,8 @@ private:
     void UpdateProviderVisibility();
     void ApplyTrialApiKey();
     void ChooseDebugDirectory();
+    void ChooseNotesDirectory();
+    void PickFolderInto(HWND edit);
     bool IsLabelControl(HWND control) const;
     int Dp(int px) const;
 
@@ -46,13 +48,16 @@ private:
     HWND hotwords_edit_ = nullptr;
     HWND debug_audio_check_ = nullptr;
     HWND debug_dir_edit_ = nullptr;
+    HWND speaker_name_edit_ = nullptr;
+    HWND notes_dir_edit_ = nullptr;
+    HWND auto_sync_check_ = nullptr;
     HFONT ui_font_ = nullptr;
     std::vector<BYTE> dialog_template_;
     std::vector<HWND> all_controls_;
     std::vector<HWND> label_controls_;
 
     static constexpr int kClientWidth = 640;
-    static constexpr int kClientHeight = 338;
+    static constexpr int kClientHeight = 452;
     static constexpr UINT kIdProviderCombo = 2001;
     static constexpr UINT kIdApiKeyEdit = 2002;
     static constexpr UINT kIdHotwordsEdit = 2004;
@@ -63,6 +68,10 @@ private:
     static constexpr UINT kIdCancel = 2012;
     static constexpr UINT kIdApplyTrialApiKey = 2013;
     static constexpr UINT kIdOpenConfigFolder = 2014;
+    static constexpr UINT kIdSpeakerNameEdit = 2015;
+    static constexpr UINT kIdNotesDirEdit = 2016;
+    static constexpr UINT kIdChooseNotesDir = 2017;
+    static constexpr UINT kIdAutoSync = 2018;
 };
 
 } // namespace voicestick
