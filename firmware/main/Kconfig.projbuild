@@ -47,4 +47,36 @@ menu "Voice Stick"
             Number of connection events the peripheral may skip when idle.
             Keep interval_max_ms * (latency + 1) <= 2000 ms for Apple compliance.
 
+    config VOICE_STICK_OFFLINE_RECORDING
+        bool "Offline recording while no host is connected"
+        default n
+        help
+            Hold the primary button while disconnected to record Opus audio
+            into a PSRAM ring buffer. Clips are persisted to the storage
+            flash partition before deep sleep and uploaded to the host app
+            over BLE (recording.* RPCs). Requires PSRAM.
+
+    config VOICE_STICK_RECORDING_PSRAM_BYTES
+        int "PSRAM ring buffer size for offline recordings (bytes)"
+        range 65536 8388608
+        default 1048576
+        help
+            Size of the PSRAM arena holding offline clips before they are
+            flushed to flash. When full, the oldest clip is evicted.
+
+    config VOICE_STICK_RECORDING_SHORT_PRESS_MS
+        int "Hold shorter than this opens pairing instead (ms)"
+        range 50 5000
+        default 400
+        help
+            While disconnected, holding the primary button shorter than this
+            discards the clip and opens the pairing window.
+
+    config VOICE_STICK_RECORDING_MIN_CLIP_MS
+        int "Discard offline clips shorter than this (ms)"
+        range 0 60000
+        default 400
+        help
+            Safety floor against accidental taps storing near-empty clips.
+
 endmenu

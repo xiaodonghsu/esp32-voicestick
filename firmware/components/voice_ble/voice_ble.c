@@ -1578,6 +1578,54 @@ esp_err_t voice_ble_send_input(uint16_t stream_id, uint16_t seq, uint32_t timest
     return notify_with_retry(s_stream_tx_attr_handle, frame, sizeof(frame), NULL, 0);
 }
 
+#define VOICE_BLE_FILE_FRAME_HEADER_LEN 16
+
+esp_err_t voice_ble_send_file(uint32_t file_id, uint32_t chunk_seq,
+                              uint32_t offset, const uint8_t *payload, size_t len)
+{
+    if (!payload || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_connected || !s_stream_tx_subscribed || s_pairing_open ||
+        s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len > UINT16_MAX - 12) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    const uint16_t payload_len = (uint16_t)(12 + len);
+    const uint8_t frame[VOICE_BLE_FILE_FRAME_HEADER_LEN] = {
+        VOICE_BLE_PROTOCOL_VERSION,
+        VOICE_BLE_TYPE_FILE,
+        (uint8_t)(payload_len & 0xff),
+        (uint8_t)(payload_len >> 8),
+        (uint8_t)(file_id & 0xff),
+        (uint8_t)((file_id >> 8) & 0xff),
+        (uint8_t)((file_id >> 16) & 0xff),
+        (uint8_t)((file_id >> 24) & 0xff),
+        (uint8_t)(chunk_seq & 0xff),
+        (uint8_t)((chunk_seq >> 8) & 0xff),
+        (uint8_t)((chunk_seq >> 16) & 0xff),
+        (uint8_t)((chunk_seq >> 24) & 0xff),
+        (uint8_t)(offset & 0xff),
+        (uint8_t)((offset >> 8) & 0xff),
+        (uint8_t)((offset >> 16) & 0xff),
+        (uint8_t)((offset >> 24) & 0xff),
+    };
+    return notify_with_retry(s_stream_tx_attr_handle, frame, sizeof(frame), payload, len);
+}
+
+size_t voice_ble_file_chunk_capacity(void)
+{
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return 0;
+    }
+    const uint16_t mtu = ble_att_mtu(s_conn_handle);
+    const size_t max_att = mtu > 3 ? (size_t)(mtu - 3) : 20;
+    return max_att > VOICE_BLE_FILE_FRAME_HEADER_LEN
+        ? max_att - VOICE_BLE_FILE_FRAME_HEADER_LEN : 0;
+}
+
 esp_err_t voice_ble_send_nop(void)
 {
     if (!s_connected || !s_stream_tx_subscribed || s_pairing_open ||

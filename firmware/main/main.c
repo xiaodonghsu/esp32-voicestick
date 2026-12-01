@@ -26,6 +26,10 @@
 #include "board.h"
 #include "ui_status.h"
 #include "voice_ble.h"
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+#include "offline_recorder.h"
+#include "recording_store.h"
+#endif
 
 static const char *TAG = "voice_stick";
 
@@ -139,6 +143,11 @@ static bool s_ota_updating;
 static bool s_pairing_open;
 static bool s_recording_pm_locked;
 static bool s_ota_pm_locked;
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+static bool s_offline_recording;
+static uint32_t s_offline_press_down_ms;
+static bool s_recording_announced;
+#endif
 
 static bool s_battery_valid;
 static int s_battery_percent;
@@ -267,7 +276,11 @@ static void restart_inactivity_timer(void)
         return;
     }
     (void)esp_timer_stop(s_inactivity_timer);
-    if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
+    if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        && !s_offline_recording
+#endif
+    ) {
         esp_err_t err = esp_timer_start_once(s_inactivity_timer, ACTIVE_WINDOW_TIMEOUT_US);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start inactivity timer failed: %s", esp_err_to_name(err));
@@ -282,6 +295,9 @@ static void restart_deep_sleep_timer(void)
     }
     (void)esp_timer_stop(s_deep_sleep_timer);
     if (!s_imu_stream.active && !s_audio_stream.capturing && !s_ota_updating &&
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        !s_offline_recording &&
+#endif
         !is_external_powered()) {
         uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
         if (!voice_ble_is_connected() && DISCONNECTED_SLEEP_TIMEOUT_US < timeout_us) {
@@ -551,6 +567,192 @@ static int find_button_index(const char *name)
     return -1;
 }
 
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+static void start_offline_recording(void)
+{
+    if (s_offline_recording || s_ota_updating) {
+        return;
+    }
+    esp_err_t err = acquire_recording_pm_locks();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "acquire recording pm lock failed: %s", esp_err_to_name(err));
+        ui_status_set_error("PM lock failed");
+        return;
+    }
+    err = offline_recorder_start();
+    if (err != ESP_OK) {
+        release_recording_pm_locks();
+        ESP_LOGE(TAG, "offline recorder start failed: %s", esp_err_to_name(err));
+        ui_status_set_error("Rec init failed");
+        return;
+    }
+    s_offline_recording = true;
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    ui_status_set_recording(0);
+}
+
+static void stop_offline_recording(uint32_t *duration_ms, uint32_t *clip_id)
+{
+    if (duration_ms) {
+        *duration_ms = 0;
+    }
+    if (clip_id) {
+        *clip_id = 0;
+    }
+    if (!s_offline_recording) {
+        return;
+    }
+    s_offline_recording = false;
+    (void)offline_recorder_stop(duration_ms, clip_id);
+    release_recording_pm_locks();
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+}
+
+static void maybe_announce_recordings(void)
+{
+    if (s_recording_announced) {
+        return;
+    }
+    const size_t count = recording_store_count();
+    if (count == 0) {
+        return;
+    }
+    char data[48];
+    snprintf(data, sizeof(data), "{\"count\":%u}", (unsigned)count);
+    if (voice_ble_send_event("recording.available", now_timestamp_ms(), data) == ESP_OK) {
+        s_recording_announced = true;
+        ESP_LOGI(TAG, "announced %u offline recording(s)", (unsigned)count);
+    }
+}
+
+#define RECORDING_LIST_MAX_ITEMS 12
+
+static void handle_rpc_recording_list(bool has_id, double id_num, const cJSON *params)
+{
+    uint64_t offset = 0;
+    uint64_t limit = RECORDING_LIST_MAX_ITEMS;
+    if (params != NULL) {
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, "offset");
+        if (item != NULL && !json_exact_uint(item, &offset)) {
+            send_rpc_error(has_id, id_num, "invalid_params", "invalid offset");
+            return;
+        }
+        item = cJSON_GetObjectItemCaseSensitive(params, "limit");
+        if (item != NULL && !json_exact_uint(item, &limit)) {
+            send_rpc_error(has_id, id_num, "invalid_params", "invalid limit");
+            return;
+        }
+    }
+    if (limit > RECORDING_LIST_MAX_ITEMS) {
+        limit = RECORDING_LIST_MAX_ITEMS;
+    }
+    const size_t total = recording_store_count();
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "total", (double)total);
+    cJSON *arr = cJSON_AddArrayToObject(res, "recordings");
+    size_t added = 0;
+    for (size_t i = (size_t)offset; i < total && added < limit; ++i) {
+        recording_meta_t meta;
+        if (!recording_store_get(i, &meta)) {
+            break;
+        }
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "id", meta.clip_id);
+        cJSON_AddNumberToObject(item, "size", meta.size);
+        cJSON_AddNumberToObject(item, "duration_ms", meta.duration_ms);
+        cJSON_AddStringToObject(item, "source", meta.in_psram ? "psram" : "flash");
+        cJSON_AddItemToArray(arr, item);
+        added++;
+    }
+    send_rpc_result(has_id, id_num, res);
+}
+
+static void handle_rpc_recording_read(bool has_id, double id_num, const cJSON *params)
+{
+    uint64_t rid = 0;
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    if (!cJSON_IsObject(params) ||
+        !json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "recording_id"), &rid) ||
+        !json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "offset"), &offset) ||
+        !json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "length"), &length) ||
+        rid == 0 || rid > UINT32_MAX || offset > UINT32_MAX ||
+        length == 0 || length > 65536) {
+        send_rpc_error(has_id, id_num, "invalid_params",
+                       "recording_id, offset and length (1..65536) required");
+        return;
+    }
+    recording_meta_t meta;
+    if (!recording_store_find((uint32_t)rid, &meta)) {
+        send_rpc_error(has_id, id_num, "not_found", "recording not found");
+        return;
+    }
+    uint32_t remaining = 0;
+    if ((uint32_t)offset < meta.size) {
+        remaining = meta.size - (uint32_t)offset;
+        if (remaining > (uint32_t)length) {
+            remaining = (uint32_t)length;
+        }
+    }
+    uint32_t sent = 0;
+    uint32_t chunk_seq = 0;
+    bool ok = true;
+    uint8_t buf[240];
+    while (ok && remaining > 0) {
+        const size_t capacity = voice_ble_file_chunk_capacity();
+        if (capacity == 0) {
+            ok = false;
+            break;
+        }
+        size_t chunk = capacity < sizeof(buf) ? capacity : sizeof(buf);
+        if (chunk > remaining) {
+            chunk = remaining;
+        }
+        const int32_t got = recording_store_read((uint32_t)rid,
+                                                 (uint32_t)offset + sent, buf, (uint32_t)chunk);
+        if (got <= 0) {
+            ok = false;
+            break;
+        }
+        if (voice_ble_send_file((uint32_t)rid, chunk_seq, (uint32_t)offset + sent,
+                                buf, (size_t)got) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        sent += (uint32_t)got;
+        remaining -= (uint32_t)got;
+        chunk_seq++;
+    }
+    const bool eof = ok && (uint32_t)offset + sent >= meta.size;
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "recording_id", (double)rid);
+    cJSON_AddNumberToObject(res, "sent", sent);
+    cJSON_AddBoolToObject(res, "eof", eof);
+    send_rpc_result(has_id, id_num, res);
+    ESP_LOGI(TAG, "recording.read id=%" PRIu64 " offset=%" PRIu64 " sent=%" PRIu32 " eof=%d",
+             rid, offset, sent, eof);
+}
+
+static void handle_rpc_recording_delete(bool has_id, double id_num, const cJSON *params)
+{
+    uint64_t rid = 0;
+    if (!cJSON_IsObject(params) ||
+        !json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "recording_id"), &rid) ||
+        rid == 0 || rid > UINT32_MAX) {
+        send_rpc_error(has_id, id_num, "invalid_params", "recording_id required");
+        return;
+    }
+    if (!recording_store_delete((uint32_t)rid)) {
+        send_rpc_error(has_id, id_num, "not_found", "recording not found");
+        return;
+    }
+    send_rpc_result(has_id, id_num, cJSON_CreateObject());
+    ESP_LOGI(TAG, "recording.delete id=%" PRIu64, rid);
+}
+#endif
+
 static void handle_rpc_device_get_info(bool has_id, double id_num)
 {
     const esp_app_desc_t *app_desc = esp_app_get_description();
@@ -640,7 +842,19 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
         cJSON_AddNullToObject(res, "battery");
     }
 
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    cJSON *offline = cJSON_AddObjectToObject(res, "offline_recording");
+    cJSON_AddStringToObject(offline, "codec", "opus");
+    cJSON_AddNumberToObject(offline, "sample_rate", 16000);
+    cJSON_AddNumberToObject(offline, "channels", 1);
+    cJSON_AddNumberToObject(offline, "frame_ms", 60);
+    cJSON_AddNumberToObject(offline, "psram_buffer_bytes", CONFIG_VOICE_STICK_RECORDING_PSRAM_BYTES);
+#endif
+
     send_rpc_result(has_id, id_num, res);
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    maybe_announce_recordings();
+#endif
 }
 
 static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *params)
@@ -1067,6 +1281,36 @@ static void handle_control_rpc(const char *json)
         }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
+    } else if (strcmp(method, "recording.list") == 0) {
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        if (s_ota_updating || voice_ble_ota_is_active()) {
+            send_rpc_error(has_id, id_num, "busy", "ota active");
+        } else {
+            handle_rpc_recording_list(has_id, id_num, params);
+        }
+#else
+        send_rpc_error(has_id, id_num, "unsupported", "recording not supported");
+#endif
+    } else if (strcmp(method, "recording.read") == 0) {
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        if (s_ota_updating || voice_ble_ota_is_active()) {
+            send_rpc_error(has_id, id_num, "busy", "ota active");
+        } else {
+            handle_rpc_recording_read(has_id, id_num, params);
+        }
+#else
+        send_rpc_error(has_id, id_num, "unsupported", "recording not supported");
+#endif
+    } else if (strcmp(method, "recording.delete") == 0) {
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        if (s_ota_updating || voice_ble_ota_is_active()) {
+            send_rpc_error(has_id, id_num, "busy", "ota active");
+        } else {
+            handle_rpc_recording_delete(has_id, id_num, params);
+        }
+#else
+        send_rpc_error(has_id, id_num, "unsupported", "recording not supported");
+#endif
     } else {
         send_rpc_error(has_id, id_num, "unsupported", "unknown method");
     }
@@ -1093,10 +1337,39 @@ static void handle_button_event(const app_event_t *event)
     note_activity();
 
     if (!voice_ble_has_active_link()) {
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        if (idx == 0) {
+            if (down && !s_offline_recording && !s_ota_updating) {
+                s_offline_press_down_ms = (uint32_t)now_timestamp_ms();
+                start_offline_recording();
+            } else if (!down && s_offline_recording) {
+                uint32_t duration_ms = 0;
+                uint32_t clip_id = 0;
+                stop_offline_recording(&duration_ms, &clip_id);
+                const uint32_t held_ms =
+                    (uint32_t)now_timestamp_ms() - s_offline_press_down_ms;
+                if (held_ms < (uint32_t)CONFIG_VOICE_STICK_RECORDING_SHORT_PRESS_MS) {
+                    if (clip_id != 0) {
+                        (void)recording_store_delete(clip_id);
+                    }
+                    voice_ble_open_pairing();
+                } else if (clip_id != 0) {
+                    char text[48];
+                    snprintf(text, sizeof(text), "Saved %u",
+                             (unsigned)recording_store_count());
+                    ui_status_set_partial_text(text);
+                } else {
+                    render_display_state();
+                }
+            }
+        }
+        return;
+#else
         if (idx == 0 && down && !s_audio_stream.capturing && !s_ota_updating) {
             voice_ble_open_pairing();
         }
         return;
+#endif
     }
 
     /* Send HID input snapshot first so it strictly precedes any audio START/END on stream_tx. */
@@ -1138,6 +1411,12 @@ static void enter_deep_sleep(bool low_battery)
         restart_deep_sleep_timer();
         return;
     }
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    if (s_offline_recording && !low_battery) {
+        restart_deep_sleep_timer();
+        return;
+    }
+#endif
     if (low_battery) {
         close_all_streams(true, "low_battery");
     }
@@ -1170,6 +1449,15 @@ static void enter_deep_sleep(bool low_battery)
     }
 
     ESP_LOGI(TAG, "entering deep sleep low_battery=%d", low_battery);
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    if (s_offline_recording) {
+        stop_offline_recording(NULL, NULL);
+    }
+    if (recording_store_count() > 0) {
+        ui_status_set_partial_text("Saving");
+        (void)recording_store_flush_to_flash();
+    }
+#endif
     release_recording_pm_locks();
     ESP_ERROR_CHECK_WITHOUT_ABORT(ui_status_set_brightness(0));
     ui_status_prepare_deep_sleep();
@@ -1368,6 +1656,12 @@ static void app_event_task(void *arg)
         case APP_EVENT_BLE_CONNECTED:
             s_battery_reported = false;
             s_handshake_window_open = true;
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+            s_recording_announced = false;
+            if (s_offline_recording) {
+                stop_offline_recording(NULL, NULL);
+            }
+#endif
             if (s_handshake_timer) {
                 (void)esp_timer_stop(s_handshake_timer);
                 (void)esp_timer_start_once(s_handshake_timer, HANDSHAKE_WINDOW_TIMEOUT_US);
@@ -1382,6 +1676,9 @@ static void app_event_task(void *arg)
             s_ota_updating = false;
             s_battery_reported = false;
             s_handshake_window_open = false;
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+            s_recording_announced = false;
+#endif
             if (s_handshake_timer) {
                 (void)esp_timer_stop(s_handshake_timer);
             }
@@ -1672,6 +1969,14 @@ void app_main(void)
         ESP_LOGE(TAG, "audio init failed: %s", esp_err_to_name(audio_err));
         ui_status_set_error("Audio init failed");
     }
+
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    esp_err_t recording_err = recording_store_init();
+    if (recording_err != ESP_OK) {
+        ESP_LOGE(TAG, "recording store init failed: %s", esp_err_to_name(recording_err));
+        ui_status_set_error("Rec init failed");
+    }
+#endif
 
     if (err == ESP_OK && !s_pairing_open) {
         ui_status_set_advertising();

@@ -74,6 +74,7 @@ All multibyte fields are **little-endian**. All v2 frames begin with `uint8_t ve
 | `0x02` | `stream_rx` | App -> Device | `audio_out` encoded audio stream frame (reserved) |
 | `0x03` | `stream_tx` | Device -> App | `imu` accelerometer / gyroscope sample frame |
 | `0x04` | `stream_tx` | Device -> App | `input` HID-style full state snapshot frame |
+| `0x05` | `stream_tx` | Device -> App | `file` bulk file chunk frame (offline recording transfer) |
 | `0x10` | `control_rx` / `control_tx` | Bidirectional | Single-packet UTF-8 JSON control/event frame |
 | `0x1F` | `control_rx` / `control_tx` | Bidirectional | Chunked UTF-8 JSON control/event frame |
 
@@ -186,6 +187,26 @@ struct InputStreamFrame {
 - Firmware emits a report on every debounced button edge with the full current `buttons_mask` and exact edge `timestamp_ms`.
 - Clients derive edges via `changed = mask ^ prev_mask` and measure press/double-click durations via `uint32` wrap-safe `(timestamp_ms - prev_timestamp_ms)`.
 - **Self-healing against packet loss**: If `seq` advances by more than 1, the host resets in-progress gesture timers (such as double-click detection) and snaps its held button state to `buttons_mask` without ever leaving a stuck key.
+
+### File Chunk Frame (`type = 0x05`)
+
+Used on `stream_tx` to carry bulk file payload bytes for an in-progress file transfer (currently offline recording clips requested via `recording.read`):
+
+```text
+struct FileChunkFrame {
+  uint8_t  version;       // 2
+  uint8_t  type;          // 0x05 file
+  uint16_t payload_len;   // 12 + data_len
+  uint32_t file_id;       // recording (clip) id this chunk belongs to
+  uint32_t chunk_seq;     // wrapping per-transfer chunk sequence
+  uint32_t offset;        // absolute byte offset of data[0] within the file
+  uint8_t  data[payload_len - 12];
+}
+```
+
+- Frames only flow while a `recording.read` request is being serviced; a frame arriving outside a read must be ignored.
+- Clients reassemble by `file_id`, using `offset` (not `chunk_seq`) as the authoritative position and discarding frames with unexpected `file_id`.
+- The matching `recording.read` response reports the total number of payload bytes sent; the client verifies it received exactly that many contiguous bytes before accepting the window.
 
 ### Link Wake-Up Frame (`type = 0x00`)
 
@@ -416,6 +437,99 @@ Pure presentation command for boards advertising `"display"`. Firmware does not 
 
 ---
 
+### Offline Recordings
+
+Firmware advertising the top-level `offline_recording` capability in `device.get_info` can capture Opus clips locally while disconnected from the host (hold `primary` on an unconnected StickS3) and expose them for transfer after the next connection. Capture starts immediately on button down; on release, clips shorter than a configurable short-press threshold (default 400 ms) are discarded and the device opens its pairing window instead, matching the pairing behavior of firmware without offline recording:
+
+```json
+"offline_recording": {
+  "codec": "opus",
+  "sample_rate": 16000,
+  "channels": 1,
+  "frame_ms": 60,
+  "psram_buffer_bytes": 262144
+}
+```
+
+Clips are captured to a PSRAM ring buffer and flushed to the `storage` FATFS partition on disconnect/low memory, so they survive reboot. Devices have no wall clock; clips are ordered oldest-first and clients stamp sync time when importing.
+
+#### 7. `recording.list`
+
+Pages through stored clips, oldest first. Server-side page limit is **12 items**.
+
+```json
+// Request
+{"id": 8, "method": "recording.list", "params": {"offset": 0, "limit": 12}}
+// Response
+{
+  "id": 8,
+  "result": {
+    "total": 2,
+    "recordings": [
+      {"id": 3, "size": 24680, "duration_ms": 15700, "source": "flash"},
+      {"id": 4, "size": 5312, "duration_ms": 3100, "source": "psram"}
+    ]
+  }
+}
+```
+
+- `size` is the full serialized clip size in bytes, including the 32-byte clip header below.
+- `source` is `"psram"` (volatile, pending flush) or `"flash"` (persisted).
+- Clients page with `offset` until `offset + recordings.length >= total`.
+
+#### 8. `recording.read`
+
+Streams up to `length` bytes (1..65536) of a clip starting at `offset` as `0x05` file chunk frames on `stream_tx`, then returns the summary response:
+
+```json
+// Request
+{"id": 9, "method": "recording.read", "params": {"recording_id": 3, "offset": 0, "length": 8192}}
+// Response
+{"id": 9, "result": {"recording_id": 3, "sent": 8192, "eof": false}}
+```
+
+- `sent` counts the payload bytes delivered by the `0x05` frames of this request; `eof` is `true` when `offset + sent >= clip size`.
+- Errors: `invalid_params` (bad/missing numbers), `not_found` (unknown or concurrently deleted clip id).
+- Only one `recording.read` may be in flight per connection; concurrent reads return `busy`.
+
+#### 9. `recording.delete`
+
+Permanently removes a stored clip (freeing PSRAM or the flash file):
+
+```json
+// Request
+{"id": 10, "method": "recording.delete", "params": {"recording_id": 3}}
+// Response
+{"id": 10, "result": {}}
+```
+
+Returns `not_found` if the clip id is unknown. Deleting the clip currently being read aborts the remaining `0x05` frames.
+
+#### Clip binary format
+
+Each clip is a self-contained serialized blob (identical in PSRAM and in flash files) — a packed 32-byte little-endian header followed by Opus packets:
+
+```text
+struct RecordingClipHeader {   // packed, 32 bytes
+  char     magic[4];       // "VSR1"
+  uint16_t version;        // 1
+  uint16_t header_size;    // 32
+  uint32_t clip_id;        // monotonically increasing, persisted in NVS
+  uint32_t flags;          // 0
+  uint32_t duration_ms;
+  uint32_t packet_count;
+  uint32_t data_bytes;     // opus payload bytes without length prefixes
+  uint16_t sample_rate;    // 16000
+  uint8_t  channels;       // 1
+  uint8_t  frame_ms;       // 60
+}
+// followed by packet_count × { uint16_t little-endian len; uint8_t opus[len]; }
+```
+
+Clients validate `magic`, `header_size`, `sample_rate`, and `channels` before decoding, then wrap the raw Opus packets in an Ogg Opus container for playback or ASR.
+
+---
+
 ### Output peripherals
 
 The App addresses each output through `output.set` and selects the peripheral with `kind`. LCDs, RGB LEDs, and future haptic actuators belong to this interface. A board may have several output kinds at once. A command targets one kind, so a game can update the score on the LCD and trigger a vibration independently.
@@ -486,7 +600,7 @@ The App sends `link.set_nop_window` as an acknowledged request on `control_rx`. 
 
 ---
 
-### System Events (2 Active + 1 Reserved)
+### System Events (3 Active + 1 Reserved)
 
 Firmware emits system events on `control_tx` only while connected and authorized.
 
@@ -525,7 +639,24 @@ Emitted when firmware passively terminates a stream without an explicit `stream.
 
 Standard `reason` values: `"lease_expired"`, `"ota"`, `"low_battery"`, `"error"`.
 
-#### 3. `stream.credit` *(reserved for future `audio_out`)*
+#### 3. `recording.available`
+
+Emitted once per connection (right after `device.get_info` is answered, or when a locally captured clip finishes while connected) when the device stores at least one offline recording and has not yet announced it on this connection:
+
+```json
+{
+  "event": "recording.available",
+  "seq": 4,
+  "timestamp_ms": 310400,
+  "data": {
+    "count": 2
+  }
+}
+```
+
+Clients use it as a hint to start (or surface a manual option for) an offline-recording sync via `recording.list` / `recording.read` / `recording.delete`. The event is informational only; sync policy (automatic or manual) belongs to the app.
+
+#### 4. `stream.credit` *(reserved for future `audio_out`)*
 
 Replenishes downlink frame credits as the device drains its playback buffer:
 

@@ -16,6 +16,7 @@
 #define VOICE_BLE_TYPE_AUDIO_OUT     0x02
 #define VOICE_BLE_TYPE_IMU           0x03
 #define VOICE_BLE_TYPE_INPUT         0x04
+#define VOICE_BLE_TYPE_FILE          0x05
 #define VOICE_BLE_TYPE_CONTROL_JSON  0x10
 #define VOICE_BLE_TYPE_CONTROL_CHUNK 0x1F
 
@@ -78,6 +79,12 @@ esp_err_t voice_ble_send_imu(uint16_t stream_id, uint16_t seq, uint32_t timestam
                              const uint8_t *samples, size_t sample_bytes);
 esp_err_t voice_ble_send_input(uint16_t stream_id, uint16_t seq, uint32_t timestamp_ms,
                                uint32_t buttons_mask);
+/* File transfer frame (type 0x05): file_id, chunk_seq (per read request),
+ * absolute offset within the file, followed by the payload bytes. */
+esp_err_t voice_ble_send_file(uint32_t file_id, uint32_t chunk_seq,
+                              uint32_t offset, const uint8_t *payload, size_t len);
+/* Max payload bytes per voice_ble_send_file call at the current ATT MTU. */
+size_t voice_ble_file_chunk_capacity(void);
 esp_err_t voice_ble_send_nop(void);
 uint32_t voice_ble_last_tx_ms(void);
 
