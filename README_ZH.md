@@ -24,7 +24,7 @@ Voice Stick 是一个适用于 macOS、Windows 和 Linux 的蓝牙语音输入�
 | --- | --- | --- | --- |
 | 固件构建目标 | `m5stack_stick_s3`（默认） | `voicestick_c3` | `magiclick_2p5` |
 | 主控与音频 | ESP32-S3-PICO-1-N8R8，ES8311 的 I2S 接口输出 16 kHz 单声道 PCM | ESP32-C3、外挂 8 MB Flash，SD18OB371 PDM 麦克风默认 1.536 MHz，经 CIC3 抽取得到 16 kHz PCM | ESP32-S3，ES8311 采集 16 kHz 单声道 PCM |
-| 按键 | 主键 GPIO11，侧键 GPIO12 | 主键 GPIO4、取消 GPIO9、上一页 GPIO8、下一页 GPIO21 | 中键 GPIO21 录音和配对，左键 GPIO0 取消 |
+| 按键 | 主键 GPIO11，侧键 GPIO12 熄屏/亮屏 | 主键 GPIO4、取消 GPIO9、上一页 GPIO8、下一页 GPIO21 | 中键 GPIO21 录音和配对，左键 GPIO0 取消 |
 | 状态显示 | ST7789P3 竖屏，135 × 240，GPIO38 控制背光 | GPIO20 驱动 WS2812B 状态灯 | 128 × 128，按 PCB 版本选择 GC9107 或 ST7735 |
 | 电源与唤醒 | PMIC 中断 GPIO13，电池供电空闲 5 分钟进入深睡 | GPIO2 控制外设供电，GPIO3 采样电池，GPIO10 读充电状态。正常深睡可由主键或插 USB 唤醒 | GPIO7 采样电池，GPIO48 读充电状态，中键从深睡唤醒 |
 
@@ -52,6 +52,10 @@ Magiclick 2P5 复位时按住左键可进入 USB 下载模式。
 | 手动确认 | 粘贴窗口中编辑后的文字 | 取消待粘贴文本 |
 
 macOS 菜单栏里的 `Send Confirmation` 可以选择立即粘贴、1、2、3、5、10、15 秒倒计时或手动确认。确认窗也可以用触控板编辑文字、点 **Send** 粘贴或点 **Cancel** 取消。
+
+StickS3 的侧键已改为熄屏/亮屏（夜间模式），上表中「侧键 / 取消键」的取消、恢复操作仅适用于 C3 和 MagiClick 2P5；StickS3 打开配对窗口时会自动点亮屏幕。
+
+StickS3 在未连接时按住主键可录制离线 Opus 录音：开始时扬声器响一声、结束时响两声，录音先存入 PSRAM，结束 `recording_flush_after_s` 秒（默认 30 秒，可在设备设置中调整，0 表示立即）后写入 Flash，深睡前必定落盘，重启不丢失；下次连接电脑后同步到桌面应用。短按主键则打开配对窗口。
 
 StickS3 和 MagiClick 2P5 在暂停确认时也可以摇晃设备，取消当前草稿。
 

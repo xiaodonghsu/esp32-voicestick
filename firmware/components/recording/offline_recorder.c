@@ -139,6 +139,9 @@ esp_err_t offline_recorder_start(void)
         audio_input_close();
         return ESP_ERR_NO_MEM;
     }
+    /* Start feedback: one click. Note the tone bleeds into the first ~0.5 s
+     * of the recording through the microphone (accepted by design). */
+    (void)audio_output_play_clicks(1);
     ESP_LOGI(TAG, "offline recording started");
     return ESP_OK;
 }
@@ -166,6 +169,8 @@ bool offline_recorder_stop(uint32_t *duration_ms, uint32_t *clip_id)
     const uint32_t duration = (uint32_t)((esp_timer_get_time() - s_start_us) / 1000);
     uint32_t stored_id = 0;
     const bool stored = recording_store_clip_end(duration, &stored_id);
+    /* End feedback: two clicks, played while the codec is still open. */
+    (void)audio_output_play_clicks(2);
     audio_input_close();
     deinit_opus();
     if (duration_ms) {

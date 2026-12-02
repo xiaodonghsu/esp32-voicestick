@@ -9,6 +9,7 @@ typedef struct {
     int i2s_port;
     i2s_std_gpio_config_t pins;
     float gain_db;
+    bool has_speaker;  /* ES8311 DAC wired to a speaker enables click feedback. */
 } es8311_input_board_t;
 
 es8311_input_board_t board_es8311_input_config(void);

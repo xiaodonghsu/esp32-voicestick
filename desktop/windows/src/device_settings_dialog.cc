@@ -158,14 +158,14 @@ INT_PTR DeviceSettingsDialog::HandleMessage(UINT message, WPARAM w_param, LPARAM
             PowerPolicy updated = policy_;
             std::string error;
             if (!CollectPolicyFromControls(&updated, &error)) {
-                MessageBoxW(hwnd_, Utf16(error).c_str(), L"Invalid Device Settings",
+                MessageBoxW(hwnd_, Utf16(error).c_str(), L"设备设置无效",
                             MB_ICONERROR | MB_OK);
                 return TRUE;
             }
             apply_in_flight_ = true;
             EnableWindow(apply_button_, FALSE);
-            SetWindowTextW(apply_button_, L"Applying...");
-            SetStatusText(L"Applying to device...");
+            SetWindowTextW(apply_button_, L"应用中...");
+            SetStatusText(L"正在应用到设备...");
             if (on_apply) on_apply(updated);
             return TRUE;
         }
@@ -205,6 +205,7 @@ INT_PTR DeviceSettingsDialog::HandleMessage(UINT message, WPARAM w_param, LPARAM
         disconnected_sleep_edit_ = nullptr;
         active_brightness_edit_ = nullptr;
         dim_brightness_edit_ = nullptr;
+        recording_flush_edit_ = nullptr;
         status_label_ = nullptr;
         apply_button_ = nullptr;
         all_controls_.clear();
@@ -234,9 +235,9 @@ LPCDLGTEMPLATE DeviceSettingsDialog::BuildDialogTemplate() {
     AppendDialogWord(&dialog_template_, 0);
     AppendDialogWord(&dialog_template_, 0);
     AppendDialogWideString(&dialog_template_,
-                           (L"Device Settings - VS-" + Utf16(device_id_)).c_str());
+                           (L"设备设置 - VS-" + Utf16(device_id_)).c_str());
     AppendDialogWord(&dialog_template_, 9);
-    AppendDialogWideString(&dialog_template_, L"Segoe UI");
+    AppendDialogWideString(&dialog_template_, L"Microsoft YaHei UI");
     return reinterpret_cast<LPCDLGTEMPLATE>(dialog_template_.data());
 }
 
@@ -265,6 +266,7 @@ void DeviceSettingsDialog::DestroyControls() {
     disconnected_sleep_edit_ = nullptr;
     active_brightness_edit_ = nullptr;
     dim_brightness_edit_ = nullptr;
+    recording_flush_edit_ = nullptr;
     status_label_ = nullptr;
     apply_button_ = nullptr;
     if (ui_font_) {
@@ -286,33 +288,33 @@ void DeviceSettingsDialog::BuildControls() {
         return remember(control);
     };
 
-    const int label_w = Dp(150);
-    const int hint_w = Dp(90);
-    const int ctrl_x = Dp(160);
+    const int label_w = Dp(180);
+    const int hint_w = Dp(146);
+    const int ctrl_x = Dp(188);
     const int ctrl_w = Dp(70);
-    const int hint_x = Dp(240);
+    const int hint_x = Dp(264);
     const int row_h = Dp(30);
     int y = Dp(20);
 
-    remember_label(CreateLabel(hwnd_, L"Dim After (seconds):", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+    remember_label(CreateLabel(hwnd_, L"屏幕变暗（秒）：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
     dim_after_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
                                           kIdDimAfterEdit, instance_));
     remember_label(CreateLeftLabel(hwnd_,
-                                   RangeHint(policy_.dim_after_s_range, L", 0 = never").c_str(),
+                                   RangeHint(policy_.dim_after_s_range, L"，0 = 不变暗").c_str(),
                                    hint_x, y + Dp(5), hint_w, Dp(20), instance_));
     y += row_h + Dp(6);
 
-    remember_label(CreateLabel(hwnd_, L"Sleep After (seconds):", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+    remember_label(CreateLabel(hwnd_, L"睡眠时间（秒）：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
     sleep_after_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
                                             kIdSleepAfterEdit, instance_));
     remember_label(CreateLeftLabel(hwnd_, RangeHint(policy_.sleep_after_s_range, L"").c_str(),
                                    hint_x, y + Dp(5), hint_w, Dp(20), instance_));
     y += row_h + Dp(6);
 
-    remember_label(CreateLabel(hwnd_, L"Disconnected Sleep (seconds):", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+    remember_label(CreateLabel(hwnd_, L"断连睡眠（秒）：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
     disconnected_sleep_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
                                                    kIdDisconnectedSleepEdit, instance_));
     remember_label(CreateLeftLabel(
@@ -320,20 +322,29 @@ void DeviceSettingsDialog::BuildControls() {
         hint_x, y + Dp(5), hint_w, Dp(20), instance_));
     y += row_h + Dp(6);
 
-    remember_label(CreateLabel(hwnd_, L"Active Brightness:", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+    remember_label(CreateLabel(hwnd_, L"常亮亮度：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
     active_brightness_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
                                                   kIdActiveBrightnessEdit, instance_));
     remember_label(CreateLeftLabel(hwnd_, RangeHint(policy_.active_brightness_range, L"").c_str(),
                                    hint_x, y + Dp(5), hint_w, Dp(20), instance_));
     y += row_h + Dp(6);
 
-    remember_label(CreateLabel(hwnd_, L"Dim Brightness:", Dp(10), y + Dp(3), label_w,
-                               Dp(20), instance_));
+    remember_label(CreateLabel(hwnd_, L"变暗亮度：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
     dim_brightness_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
                                                kIdDimBrightnessEdit, instance_));
     remember_label(CreateLeftLabel(
-        hwnd_, RangeHint(policy_.dim_brightness_range, L", 0 = screen off").c_str(),
+        hwnd_, RangeHint(policy_.dim_brightness_range, L"，0 = 熄屏").c_str(),
+        hint_x, y + Dp(5), hint_w, Dp(20), instance_));
+    y += row_h + Dp(6);
+
+    remember_label(CreateLabel(hwnd_, L"录音落盘倒计时（秒）：", Dp(10), y + Dp(3), label_w,
+                                Dp(20), instance_));
+    recording_flush_edit_ = remember(CreateEdit(hwnd_, ctrl_x, y, ctrl_w, Dp(24),
+                                                kIdRecordingFlushEdit, instance_));
+    remember_label(CreateLeftLabel(
+        hwnd_, RangeHint(policy_.recording_flush_after_s_range, L"，0 = 立即").c_str(),
         hint_x, y + Dp(5), hint_w, Dp(20), instance_));
     y += row_h + Dp(10);
 
@@ -343,10 +354,10 @@ void DeviceSettingsDialog::BuildControls() {
 
     const int btn_w = Dp(80);
     const int btn_h = Dp(30);
-    apply_button_ = remember(CreateButton(hwnd_, L"Apply",
+    apply_button_ = remember(CreateButton(hwnd_, L"应用",
                                           Dp(kClientWidth - 200), y, btn_w, btn_h,
                                           kIdApply, instance_));
-    remember(CreateButton(hwnd_, L"Close", Dp(kClientWidth - 105), y, btn_w, btn_h,
+    remember(CreateButton(hwnd_, L"关闭", Dp(kClientWidth - 105), y, btn_w, btn_h,
                           kIdClose, instance_));
 
     for (HWND control : all_controls_) {
@@ -361,6 +372,7 @@ void DeviceSettingsDialog::LoadPolicyIntoControls() {
                    std::to_wstring(policy_.disconnected_sleep_after_s).c_str());
     SetWindowTextW(active_brightness_edit_, std::to_wstring(policy_.active_brightness).c_str());
     SetWindowTextW(dim_brightness_edit_, std::to_wstring(policy_.dim_brightness).c_str());
+    SetWindowTextW(recording_flush_edit_, std::to_wstring(policy_.recording_flush_after_s).c_str());
 }
 
 bool DeviceSettingsDialog::CollectPolicyFromControls(PowerPolicy* out, std::string* error) {
@@ -371,25 +383,27 @@ bool DeviceSettingsDialog::CollectPolicyFromControls(PowerPolicy* out, std::stri
         std::uint32_t PowerPolicy::*member;
     };
     const Field fields[] = {
-        {dim_after_edit_, L"Dim After", policy_.dim_after_s_range, &PowerPolicy::dim_after_s},
-        {sleep_after_edit_, L"Sleep After", policy_.sleep_after_s_range, &PowerPolicy::sleep_after_s},
-        {disconnected_sleep_edit_, L"Disconnected Sleep",
+        {dim_after_edit_, L"屏幕变暗时间", policy_.dim_after_s_range, &PowerPolicy::dim_after_s},
+        {sleep_after_edit_, L"睡眠时间", policy_.sleep_after_s_range, &PowerPolicy::sleep_after_s},
+        {disconnected_sleep_edit_, L"断连睡眠时间",
          policy_.disconnected_sleep_after_s_range, &PowerPolicy::disconnected_sleep_after_s},
-        {active_brightness_edit_, L"Active Brightness",
+        {active_brightness_edit_, L"常亮亮度",
          policy_.active_brightness_range, &PowerPolicy::active_brightness},
-        {dim_brightness_edit_, L"Dim Brightness",
+        {dim_brightness_edit_, L"变暗亮度",
          policy_.dim_brightness_range, &PowerPolicy::dim_brightness},
+        {recording_flush_edit_, L"录音落盘倒计时",
+         policy_.recording_flush_after_s_range, &PowerPolicy::recording_flush_after_s},
     };
     for (const auto& field : fields) {
         std::uint32_t value = 0;
         if (!ParseEditUnsigned(field.edit, &value)) {
-            *error = "Enter a whole number for " + Utf8(field.name) + ".";
+            *error = "「" + Utf8(field.name) + "」需要输入一个整数。";
             return false;
         }
         if (value < field.range.min_value || value > field.range.max_value) {
-            *error = Utf8(field.name) + " must be between " +
-                     std::to_string(field.range.min_value) + " and " +
-                     std::to_string(field.range.max_value) + ".";
+            *error = "「" + Utf8(field.name) + "」必须在 " +
+                     std::to_string(field.range.min_value) + " 到 " +
+                     std::to_string(field.range.max_value) + " 之间。";
             return false;
         }
         out->*field.member = value;
@@ -402,14 +416,14 @@ void DeviceSettingsDialog::ApplyResult(bool ok, const PowerPolicy& applied, cons
     apply_in_flight_ = false;
     if (apply_button_) {
         EnableWindow(apply_button_, TRUE);
-        SetWindowTextW(apply_button_, L"Apply");
+        SetWindowTextW(apply_button_, L"应用");
     }
     if (ok) {
         policy_ = applied;
         LoadPolicyIntoControls();
-        SetStatusText(L"Settings applied to the device.");
+        SetStatusText(L"设置已应用到设备。");
     } else {
-        SetStatusText((L"Apply failed: " + Utf16(error)).c_str());
+        SetStatusText((L"应用失败：" + Utf16(error)).c_str());
     }
 }
 

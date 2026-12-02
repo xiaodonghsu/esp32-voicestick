@@ -71,6 +71,7 @@ typedef enum {
     APP_EVENT_INACTIVITY_TIMEOUT,
     APP_EVENT_HANDSHAKE_TIMEOUT,
     APP_EVENT_ENTER_DEEP_SLEEP,
+    APP_EVENT_RECORDING_FLUSH_TIMEOUT,
     APP_EVENT_OTA_BEGIN,
     APP_EVENT_OTA_PROGRESS,
     APP_EVENT_OTA_DONE,
@@ -129,6 +130,7 @@ static char s_output_title[32], s_output_icon[12];
 static uint32_t s_output_rgb, s_output_period_ms;
 static bool s_output_low_battery_hint;
 static bool s_display_dimmed;
+static bool s_screen_off;
 static bool s_handshake_window_open;
 static bool s_app_controls_nop;
 static unsigned s_nop_subscription_epoch;
@@ -166,6 +168,9 @@ static esp_timer_handle_t s_inactivity_timer;
 static esp_timer_handle_t s_handshake_timer;
 static esp_timer_handle_t s_deep_sleep_timer;
 static esp_timer_handle_t s_battery_refresh_timer;
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+static esp_timer_handle_t s_recording_flush_timer;
+#endif
 static QueueHandle_t s_app_event_queue;
 
 static void update_battery_status(void);
@@ -342,7 +347,7 @@ static void update_ble_link_speed(void)
 
 static void note_activity(void)
 {
-    if (s_display_dimmed) {
+    if (s_display_dimmed && !s_screen_off) {
         esp_err_t err = ui_status_set_brightness(s_power_policy.active_brightness);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "restore brightness failed: %s", esp_err_to_name(err));
@@ -354,6 +359,43 @@ static void note_activity(void)
     restart_inactivity_timer();
     restart_deep_sleep_timer();
     update_ble_link_speed();
+}
+
+/* Side-key screen control: turn the backlight fully off (screen content keeps
+ * updating in the dark) or back on at the active brightness. */
+static void wake_screen(void)
+{
+    if (!s_screen_off) {
+        return;
+    }
+    esp_err_t err = ui_status_set_brightness(s_power_policy.active_brightness);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wake screen failed: %s", esp_err_to_name(err));
+        return;
+    }
+    s_screen_off = false;
+    s_display_dimmed = false;
+    ui_status_set_idle_dimmed(false);
+    ESP_LOGI(TAG, "screen on");
+}
+
+static void toggle_screen_off(void)
+{
+    if (s_screen_off) {
+        wake_screen();
+        if (!s_screen_off) {
+            restart_inactivity_timer();
+            restart_deep_sleep_timer();
+        }
+        return;
+    }
+    esp_err_t err = ui_status_set_brightness(0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "screen off failed: %s", esp_err_to_name(err));
+        return;
+    }
+    s_screen_off = true;
+    ESP_LOGI(TAG, "screen off");
 }
 
 static void render_display_state(void)
@@ -599,6 +641,21 @@ static int find_button_index(const char *name)
 }
 
 #if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+/* Arm the one-shot timer that flushes PSRAM-resident offline clips to flash.
+ * 0 s policy value fires the timer immediately, i.e. flush right away. */
+static void schedule_recording_flush(void)
+{
+    if (!s_recording_flush_timer || recording_store_pending_count() == 0) {
+        return;
+    }
+    (void)esp_timer_stop(s_recording_flush_timer);
+    const uint64_t delay_us = (uint64_t)s_power_policy.recording_flush_after_s * 1000000ULL;
+    esp_err_t err = esp_timer_start_once(s_recording_flush_timer, delay_us);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "start recording flush timer failed: %s", esp_err_to_name(err));
+    }
+}
+
 static void start_offline_recording(void)
 {
     if (s_offline_recording || s_ota_updating) {
@@ -639,6 +696,9 @@ static void stop_offline_recording(uint32_t *duration_ms, uint32_t *clip_id)
     release_recording_pm_locks();
     restart_inactivity_timer();
     restart_deep_sleep_timer();
+    /* Push the finished clip out of PSRAM so it survives a reboot even when
+     * the deep-sleep flush path never runs (USB / charger powered). */
+    schedule_recording_flush();
 }
 
 static void maybe_announce_recordings(void)
@@ -807,7 +867,9 @@ static cJSON *build_power_policy_json(void)
         !cJSON_AddNumberToObject(policy, "disconnected_sleep_after_s",
                                  s_power_policy.disconnected_sleep_after_s) ||
         !cJSON_AddNumberToObject(policy, "active_brightness", s_power_policy.active_brightness) ||
-        !cJSON_AddNumberToObject(policy, "dim_brightness", s_power_policy.dim_brightness)) {
+        !cJSON_AddNumberToObject(policy, "dim_brightness", s_power_policy.dim_brightness) ||
+        !cJSON_AddNumberToObject(policy, "recording_flush_after_s",
+                                 s_power_policy.recording_flush_after_s)) {
         cJSON_Delete(policy);
         cJSON_Delete(limits);
         return NULL;
@@ -827,6 +889,9 @@ static cJSON *build_power_policy_json(void)
         !cJSON_AddItemToObject(limits, "dim_brightness",
                                build_limit_pair(POWER_POLICY_DIM_BRIGHTNESS_MIN,
                                                 POWER_POLICY_DIM_BRIGHTNESS_MAX)) ||
+        !cJSON_AddItemToObject(limits, "recording_flush_after_s",
+                               build_limit_pair(POWER_POLICY_RECORDING_FLUSH_AFTER_MIN_S,
+                                                POWER_POLICY_RECORDING_FLUSH_AFTER_MAX_S)) ||
         !cJSON_AddItemToObject(policy, "limits", limits)) {
         cJSON_Delete(policy);
         cJSON_Delete(limits);
@@ -974,6 +1039,9 @@ static void handle_rpc_power_set_policy(bool has_id, double id_num, const cJSON 
          offsetof(power_policy_t, active_brightness)},
         {"dim_brightness", POWER_POLICY_DIM_BRIGHTNESS_MIN, POWER_POLICY_DIM_BRIGHTNESS_MAX,
          offsetof(power_policy_t, dim_brightness)},
+        {"recording_flush_after_s", POWER_POLICY_RECORDING_FLUSH_AFTER_MIN_S,
+         POWER_POLICY_RECORDING_FLUSH_AFTER_MAX_S,
+         offsetof(power_policy_t, recording_flush_after_s)},
     };
     power_policy_t updated = s_power_policy;
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
@@ -997,17 +1065,25 @@ static void handle_rpc_power_set_policy(bool has_id, double id_num, const cJSON 
         return;
     }
     s_power_policy = updated;
-    ESP_LOGI(TAG, "power policy set dim=%us sleep=%us disc=%us active=%u dim_br=%u",
+    ESP_LOGI(TAG, "power policy set dim=%us sleep=%us disc=%us active=%u dim_br=%u flush=%us",
              (unsigned)s_power_policy.dim_after_s, (unsigned)s_power_policy.sleep_after_s,
              (unsigned)s_power_policy.disconnected_sleep_after_s,
              (unsigned)s_power_policy.active_brightness,
-             (unsigned)s_power_policy.dim_brightness);
+             (unsigned)s_power_policy.dim_brightness,
+             (unsigned)s_power_policy.recording_flush_after_s);
     /* Apply immediately: keep the current dim state, refresh the brightness
      * duty for it and restart both idle timers with the new timeouts. */
-    (void)ui_status_set_brightness(s_display_dimmed ? s_power_policy.dim_brightness
-                                                    : s_power_policy.active_brightness);
+    (void)ui_status_set_brightness(s_screen_off ? 0
+                                                : (s_display_dimmed ? s_power_policy.dim_brightness
+                                                                    : s_power_policy.active_brightness));
     restart_inactivity_timer();
     restart_deep_sleep_timer();
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+    /* Re-arm a pending flush with the new delay if one was scheduled. */
+    if (esp_timer_is_active(s_recording_flush_timer)) {
+        schedule_recording_flush();
+    }
+#endif
     send_rpc_result(has_id, id_num, build_power_policy_json());
 }
 
@@ -1490,7 +1566,16 @@ static void handle_button_event(const app_event_t *event)
 
     ESP_LOGI(TAG, "button %s %s mask=0x%" PRIx32,
              s_buttons[idx].name, down ? "down" : "up", s_buttons_mask);
-    note_activity();
+
+    if (strcmp(s_buttons[idx].name, "display") == 0) {
+        /* Local screen toggle; the press is still reported through the button
+         * mask below but never counts as activity that wakes the screen. */
+        if (down) {
+            toggle_screen_off();
+        }
+    } else {
+        note_activity();
+    }
 
     if (!voice_ble_has_active_link()) {
 #if CONFIG_VOICE_STICK_OFFLINE_RECORDING
@@ -1846,6 +1931,8 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_PAIRING_OPENED:
             s_pairing_open = true;
+            /* Pairing is interactive: make sure the device name is visible. */
+            wake_screen();
             reset_runtime_state(false, NULL);
             note_activity();
             ui_status_set_pairing(voice_ble_device_name());
@@ -1863,10 +1950,13 @@ static void app_event_task(void *arg)
         case APP_EVENT_INACTIVITY_TIMEOUT:
             if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
                 if (!s_display_dimmed) {
-                    esp_err_t err = ui_status_set_brightness(s_power_policy.dim_brightness);
+                    esp_err_t err = ui_status_set_brightness(s_screen_off ? 0
+                                                                          : s_power_policy.dim_brightness);
                     if (err == ESP_OK) {
                         s_display_dimmed = true;
-                        ui_status_set_idle_dimmed(true);
+                        if (!s_screen_off) {
+                            ui_status_set_idle_dimmed(true);
+                        }
                         ESP_LOGI(TAG, "display dimmed after inactivity");
                     }
                 }
@@ -1878,6 +1968,17 @@ static void app_event_task(void *arg)
             break;
         case APP_EVENT_ENTER_DEEP_SLEEP:
             enter_deep_sleep(false);
+            break;
+        case APP_EVENT_RECORDING_FLUSH_TIMEOUT:
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+        {
+            const size_t written = recording_store_flush_to_flash();
+            if (written == 0 && recording_store_pending_count() > 0) {
+                /* Flush failed (e.g. flash busy); retry after the next interval. */
+                schedule_recording_flush();
+            }
+        }
+#endif
             break;
         case APP_EVENT_OTA_BEGIN:
             s_ota_updating = true;
@@ -2009,6 +2110,14 @@ static void battery_refresh_timer_cb(void *arg)
     queue_app_event(APP_EVENT_BATTERY_REFRESH);
 }
 
+#if CONFIG_VOICE_STICK_OFFLINE_RECORDING
+static void recording_flush_timer_cb(void *arg)
+{
+    (void)arg;
+    queue_app_event(APP_EVENT_RECORDING_FLUSH_TIMEOUT);
+}
+#endif
+
 static esp_err_t init_battery_refresh_timer(void)
 {
     const esp_timer_create_args_t timer_args = {
@@ -2134,6 +2243,11 @@ void app_main(void)
         ESP_LOGE(TAG, "recording store init failed: %s", esp_err_to_name(recording_err));
         ui_status_set_error("Rec init failed");
     }
+    const esp_timer_create_args_t flush_timer_args = {
+        .callback = recording_flush_timer_cb,
+        .name = "rec_flush",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&flush_timer_args, &s_recording_flush_timer));
 #endif
 
     if (err == ESP_OK && !s_pairing_open) {

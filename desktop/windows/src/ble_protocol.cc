@@ -113,6 +113,10 @@ std::optional<PowerPolicy> ParsePowerPolicyObject(const cJSON* obj) {
     policy.disconnected_sleep_after_s = *disconnected;
     policy.active_brightness = *active;
     policy.dim_brightness = *dim_brightness;
+    // Optional so older firmware without the flush timer still parses.
+    if (const auto flush = ble_json::Unsigned<std::uint32_t>(obj, "recording_flush_after_s")) {
+        policy.recording_flush_after_s = *flush;
+    }
     if (const auto* limits = ble_json::ChildObject(obj, "limits")) {
         if (const auto range = ParsePowerPolicyRange(limits, "dim_after_s")) {
             policy.dim_after_s_range = *range;
@@ -128,6 +132,9 @@ std::optional<PowerPolicy> ParsePowerPolicyObject(const cJSON* obj) {
         }
         if (const auto range = ParsePowerPolicyRange(limits, "dim_brightness")) {
             policy.dim_brightness_range = *range;
+        }
+        if (const auto range = ParsePowerPolicyRange(limits, "recording_flush_after_s")) {
+            policy.recording_flush_after_s_range = *range;
         }
     }
     return policy;
@@ -598,7 +605,8 @@ std::string BleProtocol::RpcPowerSetPolicy(std::uint32_t id, const PowerPolicy& 
            ",\"sleep_after_s\":" + std::to_string(policy.sleep_after_s) +
            ",\"disconnected_sleep_after_s\":" + std::to_string(policy.disconnected_sleep_after_s) +
            ",\"active_brightness\":" + std::to_string(policy.active_brightness) +
-           ",\"dim_brightness\":" + std::to_string(policy.dim_brightness) + "}}";
+           ",\"dim_brightness\":" + std::to_string(policy.dim_brightness) +
+           ",\"recording_flush_after_s\":" + std::to_string(policy.recording_flush_after_s) + "}}";
 }
 
 std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text,

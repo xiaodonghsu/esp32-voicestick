@@ -60,3 +60,6 @@ void recording_store_clip_discard(void);
 /* Persists all PSRAM clips to the "storage" flash partition (FATFS).
  * Returns the number of bytes written. */
 size_t recording_store_flush_to_flash(void);
+
+/* Number of clips still residing in PSRAM (not yet persisted to flash). */
+size_t recording_store_pending_count(void);

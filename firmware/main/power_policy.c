@@ -12,6 +12,7 @@
 #define KEY_DISC_S "disc_s"
 #define KEY_BR_A "br_a"
 #define KEY_BR_D "br_d"
+#define KEY_FLUSH_S "flush_s"
 
 #define DEFAULT_DIM_AFTER_S 30
 #define DEFAULT_ACTIVE_BRIGHTNESS 128
@@ -26,6 +27,7 @@ void power_policy_get_defaults(power_policy_t *out)
     out->disconnected_sleep_after_s = CONFIG_VOICE_STICK_DISCONNECTED_SLEEP_TIMEOUT_S;
     out->active_brightness = DEFAULT_ACTIVE_BRIGHTNESS;
     out->dim_brightness = DEFAULT_DIM_BRIGHTNESS;
+    out->recording_flush_after_s = DEFAULT_DIM_AFTER_S;
 }
 
 bool power_policy_is_valid(const power_policy_t *policy)
@@ -38,7 +40,8 @@ bool power_policy_is_valid(const power_policy_t *policy)
            policy->disconnected_sleep_after_s <= POWER_POLICY_DISCONNECTED_SLEEP_AFTER_MAX_S &&
            policy->active_brightness >= POWER_POLICY_ACTIVE_BRIGHTNESS_MIN &&
            policy->active_brightness <= POWER_POLICY_ACTIVE_BRIGHTNESS_MAX &&
-           policy->dim_brightness <= POWER_POLICY_DIM_BRIGHTNESS_MAX;
+           policy->dim_brightness <= POWER_POLICY_DIM_BRIGHTNESS_MAX &&
+           policy->recording_flush_after_s <= POWER_POLICY_RECORDING_FLUSH_AFTER_MAX_S;
 }
 
 void power_policy_load(power_policy_t *out)
@@ -63,6 +66,9 @@ void power_policy_load(power_policy_t *out)
     }
     if (nvs_get_u32(handle, KEY_BR_D, &value) == ESP_OK) {
         out->dim_brightness = value;
+    }
+    if (nvs_get_u32(handle, KEY_FLUSH_S, &value) == ESP_OK) {
+        out->recording_flush_after_s = value;
     }
     nvs_close(handle);
     if (!power_policy_is_valid(out)) {
@@ -96,6 +102,7 @@ bool power_policy_store(const power_policy_t *policy)
     ok = store_u32_if_changed(handle, KEY_DISC_S, policy->disconnected_sleep_after_s) && ok;
     ok = store_u32_if_changed(handle, KEY_BR_A, policy->active_brightness) && ok;
     ok = store_u32_if_changed(handle, KEY_BR_D, policy->dim_brightness) && ok;
+    ok = store_u32_if_changed(handle, KEY_FLUSH_S, policy->recording_flush_after_s) && ok;
     err = nvs_commit(handle);
     nvs_close(handle);
     if (err != ESP_OK || !ok) {

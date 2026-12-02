@@ -90,11 +90,13 @@ struct PowerPolicy {
     std::uint32_t disconnected_sleep_after_s = 60;
     std::uint32_t active_brightness = 128;
     std::uint32_t dim_brightness = 32;
+    std::uint32_t recording_flush_after_s = 30;
     PowerPolicyRange dim_after_s_range{0, 600};
     PowerPolicyRange sleep_after_s_range{30, 86400};
     PowerPolicyRange disconnected_sleep_after_s_range{30, 86400};
     PowerPolicyRange active_brightness_range{1, 255};
     PowerPolicyRange dim_brightness_range{0, 255};
+    PowerPolicyRange recording_flush_after_s_range{0, 600};
 
     bool operator==(const PowerPolicy&) const = default;
 };

@@ -20,7 +20,7 @@ static const char *TAG = "board";
 
 static const board_button_t s_buttons[] = {
     {STICK_S3_PIN_BUTTON_FRONT, "primary"},
-    {STICK_S3_PIN_BUTTON_SIDE, "secondary"},
+    {STICK_S3_PIN_BUTTON_SIDE, "display"},
 };
 
 static board_power_event_cb_t s_power_event_cb;
@@ -157,6 +157,7 @@ es8311_input_board_t board_es8311_input_config(void)
             .din = STICK_S3_PIN_ES8311_DOUT,
         },
         .gain_db = 36.0f,
+        .has_speaker = true,
     };
 }
 

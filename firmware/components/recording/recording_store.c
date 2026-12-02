@@ -372,6 +372,22 @@ size_t recording_store_count(void)
     return count;
 }
 
+size_t recording_store_pending_count(void)
+{
+    if (!s_initialized) {
+        return 0;
+    }
+    take_lock();
+    size_t count = 0;
+    for (clip_entry_t *e = s_clips_head; e != NULL; e = e->next) {
+        if (e->in_psram && e->clip_id != 0) {
+            count++;
+        }
+    }
+    give_lock();
+    return count;
+}
+
 static bool get_meta_locked(const clip_entry_t *entry, recording_meta_t *meta)
 {
     if (!entry) {

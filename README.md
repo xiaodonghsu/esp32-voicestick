@@ -26,18 +26,19 @@ Hold the front button on the StickS3 to record. When you release it, the macOS m
 - The macOS app supports VoiceStick Cloud and OpenAI Realtime (`gpt-live-transcribe`). It streams Ogg Opus to VoiceStick Cloud or decodes the device audio to 24 kHz PCM for OpenAI.
 - During recognition, the macOS app shows a floating overlay and menu bar status. The firmware display stays in the thinking state after button release until the text is pasted or cancelled.
 - The macOS menu bar's **Send Confirmation** options are immediate paste, a countdown of 1, 2, 3, 5, 10, or 15 seconds, and manual confirmation. The default countdown is 1 second.
-- Pressing the front button during the countdown reveals the confirmation controls below the text in the same overlay. Click the text to edit it. Click **Send** or press the front button again to paste your edits. Click **Cancel** or press the side button to discard them.
+- Pressing the front button during the countdown reveals the confirmation controls below the text in the same overlay. Click the text to edit it. Click **Send** or press the front button again to paste your edits. Click **Cancel** to discard them.
 - On StickS3 and MagiClick 2P5, shaking the device while the confirmation is paused also cancels the draft.
-- Pressing the side button while idle restores the last recoverable input confirmation.
+- On boards whose side button reports the `secondary` role (VoiceStick C3, MagiClick 2P5), pressing it during the countdown discards the draft, and pressing it while idle restores the last recoverable input confirmation. The StickS3 side button reports `display` instead and toggles the backlight off/on (night mode); opening the pairing window turns the screen back on.
 - Optional debug audio cache saves each valid recognition session as Ogg Opus, with the source device ID included in the file name when available.
 - Firmware updates are checked from a signed-by-hash manifest on app launch, device connect/reconnect, and manual menu refresh. Updates are offered per connected device.
 - The firmware screen shows pairing, ready, listening, thinking, pending confirmation, error, and battery states based on app-sent `ui_state` updates. It dims after 30 seconds of inactivity. On battery power it enters deep sleep after 5 minutes, or after 1 minute while no host is connected; while charging or USB powered it stays at the dimmed-screen stage. The front button wakes it from deep sleep.
+- While disconnected, holding the front button records an offline Opus clip into PSRAM; the speaker plays one click when capture starts and two when it ends. Clips are written to flash `recording_flush_after_s` seconds after the recording ends (default 30 s, `0` = immediately; always flushed before deep sleep), so they survive reboots even while USB powered, and sync to the desktop app after the next connection. A short press instead opens the pairing window.
 
 ## Hardware Target
 
 - Board: M5Stack StickS3 / ESP32-S3-PICO-1-N8R8
 - Front button: GPIO11, protocol `primary`, push-to-talk and deep-sleep wake
-- Side button: GPIO12, protocol `secondary`, cancel or restore the last input confirmation
+- Side button: GPIO12, protocol `display`, toggles the LCD backlight off/on (night mode)
 - PMIC IRQ: GPIO13
 - Audio codec: ES8311 over I2S, 16 kHz / 16 bit / mono
 - Display: 135 x 240 ST7789P3 portrait screen

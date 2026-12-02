@@ -40,7 +40,7 @@ Service UUID:
 
 With no active BLE link, a press of the `primary` button advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5106` for pairing. A VoiceStick without an authorized host opens this window by itself after boot or wake. The window closes after 60 seconds or a successful encrypted BLE bond. Each VoiceStick authorizes one host at a time but keeps the bonds of up to four hosts, so a previous host can be authorized again in the pairing window without forgetting the device in its system Bluetooth settings. When bond storage is full, the oldest bond other than the authorized host's is removed.
 
-Outside the pairing window, a VoiceStick with an authorized host advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107` for reconnection; this advertisement is not discoverable, so system "add device" lists only show a VoiceStick in its pairing window. After a link comes up without encryption, the firmware waits 1.5 seconds before sending an SMP Security Request so a host can pair or restore encryption on its own first. Hosts should start pairing a few hundred milliseconds after the link is up rather than with the connection itself, because NimBLE answers a pairing request from a host it still has keys for with Pairing Failed while still reading remote features. A 3-second hold of `secondary` opens the pairing window. Earlier legacy firmware advertised the service UUID directly.
+Outside the pairing window, a VoiceStick with an authorized host advertises `8f2f0b84-6e6f-4b23-88f7-3a3ceafc5107` for reconnection; this advertisement is not discoverable, so system "add device" lists only show a VoiceStick in its pairing window. After a link comes up without encryption, the firmware waits 1.5 seconds before sending an SMP Security Request so a host can pair or restore encryption on its own first. Hosts should start pairing a few hundred milliseconds after the link is up rather than with the connection itself, because NimBLE answers a pairing request from a host it still has keys for with Pairing Failed while still reading remote features. While disconnected, a short press of `primary` opens the pairing window (on offline-recording firmware the just-recorded clip is discarded first). Earlier legacy firmware advertised the service UUID directly.
 
 Desktop apps use the pairing advertisement in the device picker and check the encrypted `authorized` characteristic before saving the device. Background scanning uses the reconnect and legacy advertisements and matches the local `VS-XXXX` list. Firmware validates the saved host bond before accepting control, stream, or OTA writes or sending notifications. Desktop apps can connect to multiple VoiceSticks simultaneously.
 
@@ -279,15 +279,17 @@ Response (StickS3 example):
       "disconnected_sleep_after_s": 60,
       "active_brightness": 128,
       "dim_brightness": 32,
+      "recording_flush_after_s": 30,
       "limits": {
         "dim_after_s": [0, 600],
         "sleep_after_s": [30, 86400],
         "disconnected_sleep_after_s": [30, 86400],
         "active_brightness": [1, 255],
-        "dim_brightness": [0, 255]
+        "dim_brightness": [0, 255],
+        "recording_flush_after_s": [0, 600]
       }
     },
-    "buttons": ["primary", "secondary"],
+    "buttons": ["primary", "display"],
     "streams": {
       "input": {},
       "audio_in": {
@@ -472,12 +474,14 @@ Configures the device's runtime power policy: display/LED dim delay, deep-sleep 
     "disconnected_sleep_after_s": 60,
     "active_brightness": 200,
     "dim_brightness": 32,
+    "recording_flush_after_s": 30,
     "limits": {
       "dim_after_s": [0, 600],
       "sleep_after_s": [30, 86400],
       "disconnected_sleep_after_s": [30, 86400],
       "active_brightness": [1, 255],
-      "dim_brightness": [0, 255]
+      "dim_brightness": [0, 255],
+      "recording_flush_after_s": [0, 600]
     }
   }
 }
@@ -488,6 +492,7 @@ Configures the device's runtime power policy: display/LED dim delay, deep-sleep 
 - `disconnected_sleep_after_s`: used instead of `sleep_after_s` while no host is connected, but only when it is shorter.
 - `active_brightness`: display/LED duty while active (`1..255`).
 - `dim_brightness`: duty while dimmed (`0` = screen fully off).
+- `recording_flush_after_s`: seconds of idle time after an offline recording ends before PSRAM-resident clips are written to the `storage` FATFS partition (`0` = flush immediately when the recording ends). This runs even while USB powered/charging, where the deep-sleep flush path never executes; a pending flush is re-armed with the new delay when this field changes.
 - Validation is atomic: any missing, non-integer, or out-of-`limits` field returns `invalid_params` and **nothing** is changed or persisted.
 - On success the new policy is **persisted in NVS** (namespace `voice_power`) — the deliberate exception to volatile device state, since deep sleep reboots the device — and applied immediately: the current dim state is kept, its duty refreshed, and the dim/deep-sleep timers restarted with the new timeouts.
 - Requires a request `id`; notifications are silently ignored. Returns `busy` while OTA is active and `internal` if the NVS write fails. `device.reset`, disconnect, and reconnection do not clear the policy.
@@ -509,7 +514,9 @@ Firmware advertising the top-level `offline_recording` capability in `device.get
 }
 ```
 
-Clips are captured to a PSRAM ring buffer and flushed to the `storage` FATFS partition on disconnect/low memory, so they survive reboot. Devices have no wall clock; clips are ordered oldest-first and clients stamp sync time when importing.
+Clips are captured to a PSRAM ring buffer. The device flushes PSRAM-resident clips to the `storage` FATFS partition `recording_flush_after_s` seconds after an offline recording ends (see `power.set_policy`; default 30 s, `0` = immediately), and always flushes right before entering deep sleep, so clips survive reboot even while USB powered. Devices have no wall clock; clips are ordered oldest-first and clients stamp sync time when importing.
+
+StickS3 plays click feedback on the ES8311 speaker for offline recordings: one click when capture starts (the tone bleeds into the first ~0.5 s of the recording through the microphone) and two clicks when it ends. The side (`display`) button toggles the backlight off/on so recordings can be taken with the screen dark (night mode); screen content keeps updating while the backlight is off, and only the `display` button or opening the pairing window turns it back on.
 
 #### 8. `recording.list`
 
@@ -755,7 +762,8 @@ Replenishes downlink frame credits as the device drains its playback buffer:
 - **Non-persistent runtime state**: NVS stores only `device_uuid`, BLE bonds/owner, and the power policy set via `power.set_policy` (a deliberate exception — power policy is hardware configuration that must survive deep sleep, which is a reboot). Active streams, display state, and connection parameters are strictly volatile.
 - **Disconnect**: Firmware immediately stops all streams, powers off sensors/microphone, and resets display to default idle.
 - **Deep sleep**:
-  - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage. These timeouts and both brightness levels are the **defaults** of the runtime-configurable, NVS-persisted power policy (see `power.set_policy`).
+  - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage. These timeouts, both brightness levels, and the post-recording flush countdown are the **defaults** of the runtime-configurable, NVS-persisted power policy (see `power.set_policy`).
+  - The StickS3 side button reports as `display` and toggles the backlight off/on locally (night mode); other boards keep a `secondary` cancel button.
   - VoiceStick C3 turns off its status LED while waiting for the host and enters deep sleep after 60 minutes idle on battery (or 1 minute while disconnected).
   - Active leased streams (`imu`), active audio capture, or OTA prevent deep sleep.
   - Waking from deep sleep via the front button boots cleanly, reconnects BLE, and goes through the standard App initialization handshake before any voice or game streams run.
@@ -793,7 +801,7 @@ The desktop app owns all product workflows on top of Protocol v2 primitives:
 - **Voice dictation**:
   - Arms `audio_in` with `button_hold` (Hold-to-Talk) or `button_toggle` (Click-to-Talk) on `primary`.
   - Discards utterances shorter than 0.5 seconds locally (measured from `AudioStreamFrame` `START`..`END` timestamps/frames) without calling ASR.
-  - Recognizes `secondary` short-click (`< 3000 ms`) to cancel or restore, and on macOS recognizes a `secondary` double-click (second press within 180 ms of first release, second hold `<= 180 ms`) to toggle translation mode.
+  - Recognizes `secondary` short-click (`< 3000 ms`) to cancel or restore, and on macOS recognizes a `secondary` double-click (second press within 180 ms of first release, second hold `<= 180 ms`) to toggle translation mode. Not applicable to boards whose side button reports as `display` (StickS3), where the side button only toggles the backlight.
 - **Pending confirmation & shake-to-cancel**:
   - When entering `pending_confirmation`, the app calls `stream.stop` on `audio_in` (so `primary` confirms/pauses instead of recording), sends the confirmation prompt to LCD outputs or turns the RGB output off, and—if the device advertises `"imu"` with `"accel"`—calls `stream.start({"kind":"imu","format":{"channels":["accel"],"rate_hz":50},"lease_ms":3000})` to run shake detection locally in the app.
   - On confirm, cancel, or timeout, the app stops the `imu` stream, re-arms `audio_in`, and sets `display.set({"scene":"idle",...})`.

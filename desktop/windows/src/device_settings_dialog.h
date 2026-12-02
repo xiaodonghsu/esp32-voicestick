@@ -57,6 +57,7 @@ private:
     HWND disconnected_sleep_edit_ = nullptr;
     HWND active_brightness_edit_ = nullptr;
     HWND dim_brightness_edit_ = nullptr;
+    HWND recording_flush_edit_ = nullptr;
     HWND status_label_ = nullptr;
     HWND apply_button_ = nullptr;
     HFONT ui_font_ = nullptr;
@@ -65,7 +66,7 @@ private:
     std::vector<HWND> label_controls_;
 
     static constexpr int kClientWidth = 420;
-    static constexpr int kClientHeight = 248;
+    static constexpr int kClientHeight = 310;
     static constexpr UINT kIdDimAfterEdit = 3001;
     static constexpr UINT kIdSleepAfterEdit = 3002;
     static constexpr UINT kIdDisconnectedSleepEdit = 3003;
@@ -73,6 +74,7 @@ private:
     static constexpr UINT kIdDimBrightnessEdit = 3005;
     static constexpr UINT kIdApply = 3006;
     static constexpr UINT kIdClose = 3007;
+    static constexpr UINT kIdRecordingFlushEdit = 3008;
 };
 
 } // namespace voicestick
