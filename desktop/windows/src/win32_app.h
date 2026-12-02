@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_config.h"
+#include "device_settings_dialog.h"
 #include "firmware_update_dialog.h"
 #include "input_injector_win.h"
 #include "onboarding_dialog.h"
@@ -70,6 +71,7 @@ private:
     bool ShowOnboarding();
     void ShowPairDeviceDialog();
     void ShowSettings();
+    void ShowDeviceSettingsDialog(const std::string& device_id);
     void SaveInputOptions();
     void SaveDeviceThemeColor(const std::string& device_id, OverlayThemeColor color);
     void SaveDeviceOverlayPosition(const std::string& device_id, OverlayPosition position);
@@ -100,6 +102,7 @@ private:
     std::unique_ptr<VoiceStickCoordinator> coordinator_;
     std::shared_ptr<PairDeviceDialog> pair_device_dialog_;
     std::unique_ptr<SettingsDialog> settings_dialog_;
+    std::unique_ptr<DeviceSettingsDialog> device_settings_dialog_;
     std::unique_ptr<FirmwareUpdateDialog> firmware_update_dialog_;
     std::unique_ptr<OverlayWindow> overlay_;
     std::unique_ptr<SubtitleWindow> subtitles_;

@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "iot_button.h"
+#include "power_policy.h"
 
 #include "audio_pipeline.h"
 #include "board.h"
@@ -34,16 +36,10 @@
 static const char *TAG = "voice_stick";
 
 #define BATTERY_REFRESH_FALLBACK_US (60 * 1000000ULL)
-#define ACTIVE_WINDOW_TIMEOUT_MS (30 * 1000)
-#define ACTIVE_WINDOW_TIMEOUT_US (ACTIVE_WINDOW_TIMEOUT_MS * 1000ULL)
 #define HANDSHAKE_WINDOW_TIMEOUT_US (3 * 1000000ULL)
 #define FAST_DOWNLINK_WINDOW_US (1500 * 1000LL)
 #define FAST_DOWNLINK_NOP_INTERVAL_MS 180
 #define FAST_DOWNLINK_NOP_INTERVAL_US (FAST_DOWNLINK_NOP_INTERVAL_MS * 1000LL)
-#define DISPLAY_ACTIVE_BRIGHTNESS 128
-#define DISPLAY_DIM_BRIGHTNESS 32
-#define DEEP_SLEEP_TIMEOUT_US (CONFIG_VOICE_STICK_DEEP_SLEEP_TIMEOUT_S * 1000000ULL)
-#define DISCONNECTED_SLEEP_TIMEOUT_US (CONFIG_VOICE_STICK_DISCONNECTED_SLEEP_TIMEOUT_S * 1000000ULL)
 #define MAX_BUTTONS 4
 #define IMU_MIN_LEASE_MS 500
 #define IMU_MAX_LEASE_MS 5000
@@ -157,6 +153,8 @@ static bool s_battery_reported;
 static int s_last_reported_percent;
 static bool s_last_reported_charging;
 static bool s_last_reported_usb;
+
+static power_policy_t s_power_policy;
 
 static esp_pm_lock_handle_t s_cpu_freq_lock;
 #if CONFIG_IDF_TARGET_ESP32C3
@@ -276,12 +274,13 @@ static void restart_inactivity_timer(void)
         return;
     }
     (void)esp_timer_stop(s_inactivity_timer);
-    if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating
+    if (s_power_policy.dim_after_s > 0 && !s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating
 #if CONFIG_VOICE_STICK_OFFLINE_RECORDING
         && !s_offline_recording
 #endif
     ) {
-        esp_err_t err = esp_timer_start_once(s_inactivity_timer, ACTIVE_WINDOW_TIMEOUT_US);
+        const uint64_t dim_timeout_us = (uint64_t)s_power_policy.dim_after_s * 1000000ULL;
+        esp_err_t err = esp_timer_start_once(s_inactivity_timer, dim_timeout_us);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "start inactivity timer failed: %s", esp_err_to_name(err));
         }
@@ -299,9 +298,10 @@ static void restart_deep_sleep_timer(void)
         !s_offline_recording &&
 #endif
         !is_external_powered()) {
-        uint64_t timeout_us = DEEP_SLEEP_TIMEOUT_US;
-        if (!voice_ble_is_connected() && DISCONNECTED_SLEEP_TIMEOUT_US < timeout_us) {
-            timeout_us = DISCONNECTED_SLEEP_TIMEOUT_US;
+        uint64_t timeout_us = (uint64_t)s_power_policy.sleep_after_s * 1000000ULL;
+        if (!voice_ble_is_connected() &&
+            s_power_policy.disconnected_sleep_after_s < s_power_policy.sleep_after_s) {
+            timeout_us = (uint64_t)s_power_policy.disconnected_sleep_after_s * 1000000ULL;
         }
         esp_err_t err = esp_timer_start_once(s_deep_sleep_timer, timeout_us);
         if (err != ESP_OK) {
@@ -343,7 +343,7 @@ static void update_ble_link_speed(void)
 static void note_activity(void)
 {
     if (s_display_dimmed) {
-        esp_err_t err = ui_status_set_brightness(DISPLAY_ACTIVE_BRIGHTNESS);
+        esp_err_t err = ui_status_set_brightness(s_power_policy.active_brightness);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "restore brightness failed: %s", esp_err_to_name(err));
         } else {
@@ -495,16 +495,42 @@ static void reset_runtime_state(bool emit_closed, const char *reason)
     update_ble_link_speed();
 }
 
-static void send_rpc_json(cJSON *root)
+/* Serializes and sends an RPC response. When the printed payload exceeds the
+ * peer's control-message budget (older apps never advertise one), the optional
+ * power_policy object is dropped so device.get_info stays within budget. */
+static void send_rpc_json_limited(cJSON *root, size_t budget_bytes)
 {
     char *printed = cJSON_PrintUnformatted(root);
+    if (!printed) {
+        return;
+    }
+    if (strlen(printed) > budget_bytes) {
+        cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+        cJSON *policy = result ? cJSON_DetachItemFromObjectCaseSensitive(result, "power_policy")
+                               : NULL;
+        if (policy) {
+            cJSON_Delete(policy);
+            cJSON_free(printed);
+            printed = cJSON_PrintUnformatted(root);
+        }
+    }
     if (printed) {
+        const size_t printed_len = strlen(printed);
+        if (printed_len > VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES) {
+            ESP_LOGE(TAG, "rpc response too large: %u bytes (max %u): %.80s",
+                     (unsigned)printed_len, (unsigned)VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES, printed);
+        }
         (void)voice_ble_send_control_json(printed);
         cJSON_free(printed);
     }
 }
 
-static void send_rpc_result(bool has_id, double id_num, cJSON *result)
+static void send_rpc_json(cJSON *root)
+{
+    send_rpc_json_limited(root, VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES);
+}
+
+static void send_rpc_result_limited(bool has_id, double id_num, cJSON *result, size_t budget_bytes)
 {
     if (!has_id) {
         cJSON_Delete(result);
@@ -517,8 +543,13 @@ static void send_rpc_result(bool has_id, double id_num, cJSON *result)
     }
     cJSON_AddNumberToObject(resp, "id", id_num);
     cJSON_AddItemToObject(resp, "result", result ? result : cJSON_CreateObject());
-    send_rpc_json(resp);
+    send_rpc_json_limited(resp, budget_bytes);
     cJSON_Delete(resp);
+}
+
+static void send_rpc_result(bool has_id, double id_num, cJSON *result)
+{
+    send_rpc_result_limited(has_id, id_num, result, VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES);
 }
 
 static void send_rpc_error(bool has_id, double id_num, const char *code, const char *message)
@@ -753,8 +784,70 @@ static void handle_rpc_recording_delete(bool has_id, double id_num, const cJSON 
 }
 #endif
 
-static void handle_rpc_device_get_info(bool has_id, double id_num)
+static cJSON *build_limit_pair(uint32_t min_value, uint32_t max_value)
 {
+    cJSON *pair = cJSON_CreateArray();
+    if (!pair) {
+        return NULL;
+    }
+    cJSON_AddItemToArray(pair, cJSON_CreateNumber((double)min_value));
+    cJSON_AddItemToArray(pair, cJSON_CreateNumber((double)max_value));
+    return pair;
+}
+
+/* Shared shape used both as device.get_info.power_policy and as the
+ * power.set_policy result: current values plus inclusive limits. */
+static cJSON *build_power_policy_json(void)
+{
+    cJSON *policy = cJSON_CreateObject();
+    cJSON *limits = cJSON_CreateObject();
+    if (!policy || !limits ||
+        !cJSON_AddNumberToObject(policy, "dim_after_s", s_power_policy.dim_after_s) ||
+        !cJSON_AddNumberToObject(policy, "sleep_after_s", s_power_policy.sleep_after_s) ||
+        !cJSON_AddNumberToObject(policy, "disconnected_sleep_after_s",
+                                 s_power_policy.disconnected_sleep_after_s) ||
+        !cJSON_AddNumberToObject(policy, "active_brightness", s_power_policy.active_brightness) ||
+        !cJSON_AddNumberToObject(policy, "dim_brightness", s_power_policy.dim_brightness)) {
+        cJSON_Delete(policy);
+        cJSON_Delete(limits);
+        return NULL;
+    }
+    if (!cJSON_AddItemToObject(limits, "dim_after_s",
+                               build_limit_pair(POWER_POLICY_DIM_AFTER_MIN_S,
+                                                POWER_POLICY_DIM_AFTER_MAX_S)) ||
+        !cJSON_AddItemToObject(limits, "sleep_after_s",
+                               build_limit_pair(POWER_POLICY_SLEEP_AFTER_MIN_S,
+                                                POWER_POLICY_SLEEP_AFTER_MAX_S)) ||
+        !cJSON_AddItemToObject(limits, "disconnected_sleep_after_s",
+                               build_limit_pair(POWER_POLICY_DISCONNECTED_SLEEP_AFTER_MIN_S,
+                                                POWER_POLICY_DISCONNECTED_SLEEP_AFTER_MAX_S)) ||
+        !cJSON_AddItemToObject(limits, "active_brightness",
+                               build_limit_pair(POWER_POLICY_ACTIVE_BRIGHTNESS_MIN,
+                                                POWER_POLICY_ACTIVE_BRIGHTNESS_MAX)) ||
+        !cJSON_AddItemToObject(limits, "dim_brightness",
+                               build_limit_pair(POWER_POLICY_DIM_BRIGHTNESS_MIN,
+                                                POWER_POLICY_DIM_BRIGHTNESS_MAX)) ||
+        !cJSON_AddItemToObject(policy, "limits", limits)) {
+        cJSON_Delete(policy);
+        cJSON_Delete(limits);
+        return NULL;
+    }
+    return policy;
+}
+
+static void handle_rpc_device_get_info(bool has_id, double id_num, const cJSON *params)
+{
+    /* Newer apps advertise their control-message budget so the response may
+     * carry power_policy; peers without the field get the legacy 1024-byte
+     * budget and a response with power_policy trimmed to fit. */
+    size_t app_budget = VOICE_BLE_LEGACY_MAX_CONTROL_MESSAGE_BYTES;
+    uint64_t advertised_budget = 0;
+    if (json_exact_uint(cJSON_GetObjectItemCaseSensitive(params, "max_message_bytes"),
+                        &advertised_budget) &&
+        advertised_budget >= VOICE_BLE_LEGACY_MAX_CONTROL_MESSAGE_BYTES &&
+        advertised_budget <= VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES) {
+        app_budget = (size_t)advertised_budget;
+    }
     const esp_app_desc_t *app_desc = esp_app_get_description();
     const char *version = app_desc ? app_desc->version : "unknown";
     const char *uuid = voice_ble_device_uuid();
@@ -772,6 +865,7 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
     cJSON_AddNumberToObject(window, "min_interval_ms", 100);
     cJSON_AddNumberToObject(window, "max_interval_ms", 1000);
     cJSON_AddNumberToObject(window, "max_lease_ms", 10000);
+    cJSON_AddItemToObject(res, "power_policy", build_power_policy_json());
     cJSON *buttons = cJSON_AddArrayToObject(res, "buttons");
     for (size_t i = 0; i < s_button_count; ++i) {
         cJSON_AddItemToArray(buttons, cJSON_CreateString(s_buttons[i].name));
@@ -851,10 +945,70 @@ static void handle_rpc_device_get_info(bool has_id, double id_num)
     cJSON_AddNumberToObject(offline, "psram_buffer_bytes", CONFIG_VOICE_STICK_RECORDING_PSRAM_BYTES);
 #endif
 
-    send_rpc_result(has_id, id_num, res);
+    send_rpc_result_limited(has_id, id_num, res, app_budget);
 #if CONFIG_VOICE_STICK_OFFLINE_RECORDING
     maybe_announce_recordings();
 #endif
+}
+
+static void handle_rpc_power_set_policy(bool has_id, double id_num, const cJSON *params)
+{
+    if (s_ota_updating || voice_ble_ota_is_active()) {
+        send_rpc_error(has_id, id_num, "busy", "ota active");
+        return;
+    }
+    static const struct {
+        const char *json_name;
+        uint32_t min_value;
+        uint32_t max_value;
+        size_t offset;
+    } fields[] = {
+        {"dim_after_s", POWER_POLICY_DIM_AFTER_MIN_S, POWER_POLICY_DIM_AFTER_MAX_S,
+         offsetof(power_policy_t, dim_after_s)},
+        {"sleep_after_s", POWER_POLICY_SLEEP_AFTER_MIN_S, POWER_POLICY_SLEEP_AFTER_MAX_S,
+         offsetof(power_policy_t, sleep_after_s)},
+        {"disconnected_sleep_after_s", POWER_POLICY_DISCONNECTED_SLEEP_AFTER_MIN_S,
+         POWER_POLICY_DISCONNECTED_SLEEP_AFTER_MAX_S,
+         offsetof(power_policy_t, disconnected_sleep_after_s)},
+        {"active_brightness", POWER_POLICY_ACTIVE_BRIGHTNESS_MIN, POWER_POLICY_ACTIVE_BRIGHTNESS_MAX,
+         offsetof(power_policy_t, active_brightness)},
+        {"dim_brightness", POWER_POLICY_DIM_BRIGHTNESS_MIN, POWER_POLICY_DIM_BRIGHTNESS_MAX,
+         offsetof(power_policy_t, dim_brightness)},
+    };
+    power_policy_t updated = s_power_policy;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, fields[i].json_name);
+        if (item == NULL) {
+            continue;
+        }
+        uint64_t value = 0;
+        if (!json_exact_uint(item, &value) || value < fields[i].min_value ||
+            value > fields[i].max_value) {
+            char message[64];
+            snprintf(message, sizeof(message), "%s must be %u..%u", fields[i].json_name,
+                     (unsigned)fields[i].min_value, (unsigned)fields[i].max_value);
+            send_rpc_error(has_id, id_num, "invalid_params", message);
+            return;
+        }
+        *(uint32_t *)((uint8_t *)&updated + fields[i].offset) = (uint32_t)value;
+    }
+    if (!power_policy_store(&updated)) {
+        send_rpc_error(has_id, id_num, "internal", "failed to persist power policy");
+        return;
+    }
+    s_power_policy = updated;
+    ESP_LOGI(TAG, "power policy set dim=%us sleep=%us disc=%us active=%u dim_br=%u",
+             (unsigned)s_power_policy.dim_after_s, (unsigned)s_power_policy.sleep_after_s,
+             (unsigned)s_power_policy.disconnected_sleep_after_s,
+             (unsigned)s_power_policy.active_brightness,
+             (unsigned)s_power_policy.dim_brightness);
+    /* Apply immediately: keep the current dim state, refresh the brightness
+     * duty for it and restart both idle timers with the new timeouts. */
+    (void)ui_status_set_brightness(s_display_dimmed ? s_power_policy.dim_brightness
+                                                    : s_power_policy.active_brightness);
+    restart_inactivity_timer();
+    restart_deep_sleep_timer();
+    send_rpc_result(has_id, id_num, build_power_policy_json());
 }
 
 static void handle_rpc_stream_start(bool has_id, double id_num, const cJSON *params)
@@ -1216,7 +1370,7 @@ static void handle_control_rpc(const char *json)
     }
 
     if (strcmp(method, "device.get_info") == 0) {
-        handle_rpc_device_get_info(has_id, id_num);
+        handle_rpc_device_get_info(has_id, id_num, params);
     } else if (strcmp(method, "link.set_nop_window") == 0) {
         uint64_t interval = 0, lease = 0;
         const cJSON *item = cJSON_GetObjectItemCaseSensitive(params, "interval_ms");
@@ -1281,6 +1435,8 @@ static void handle_control_rpc(const char *json)
         }
     } else if (strcmp(method, "display.set") == 0) {
         handle_rpc_display_set(has_id, id_num, params);
+    } else if (strcmp(method, "power.set_policy") == 0 && has_id) {
+        handle_rpc_power_set_policy(true, id_num, params);
     } else if (strcmp(method, "recording.list") == 0) {
 #if CONFIG_VOICE_STICK_OFFLINE_RECORDING
         if (s_ota_updating || voice_ble_ota_is_active()) {
@@ -1707,7 +1863,7 @@ static void app_event_task(void *arg)
         case APP_EVENT_INACTIVITY_TIMEOUT:
             if (!s_audio_stream.capturing && !s_imu_stream.active && !s_ota_updating) {
                 if (!s_display_dimmed) {
-                    esp_err_t err = ui_status_set_brightness(DISPLAY_DIM_BRIGHTNESS);
+                    esp_err_t err = ui_status_set_brightness(s_power_policy.dim_brightness);
                     if (err == ESP_OK) {
                         s_display_dimmed = true;
                         ui_status_set_idle_dimmed(true);
@@ -1945,7 +2101,9 @@ void app_main(void)
     ESP_ERROR_CHECK(init_power_management());
     ESP_ERROR_CHECK(board_init());
     s_imu = board_imu();
+    power_policy_load(&s_power_policy);
     ESP_ERROR_CHECK(ui_status_init());
+    ESP_ERROR_CHECK(ui_status_set_brightness(s_power_policy.active_brightness));
     ESP_ERROR_CHECK(init_inactivity_timer());
     ESP_ERROR_CHECK(init_handshake_timer());
     ESP_ERROR_CHECK(init_deep_sleep_timer());

@@ -53,6 +53,8 @@ constexpr UINT kMenuCheckFirmwareBase = 5800;
 constexpr UINT kMenuCheckFirmwareEnd = 5899;
 constexpr UINT kMenuSyncRecordingsBase = 5900;
 constexpr UINT kMenuSyncRecordingsEnd = 5999;
+constexpr UINT kMenuDeviceSettingsBase = 6000;
+constexpr UINT kMenuDeviceSettingsEnd = 6099;
 constexpr UINT kMenuOptionsPerDevice = 6;
 constexpr UINT kMenuTranslationsPerDevice = 24;
 
@@ -395,6 +397,7 @@ bool Win32App::RecordFirmwareReminder(const std::string& device_key, const std::
 }
 
 void Win32App::CheckFirmwareReminders() {
+    if (!config_.firmware_update_prompts) return;
     if (is_shutting_down_ || is_tray_menu_open_ || is_showing_firmware_prompt_ ||
         manual_firmware_check_device_ || !IsWindowEnabled(hwnd_) ||
         !coordinator_ || !coordinator_->IsIdleForFirmwareReminder() ||
@@ -778,6 +781,11 @@ LRESULT Win32App::HandleMessage(UINT message, WPARAM w_param, LPARAM l_param) {
                 if (index < paired_device_ids_.size() && coordinator_) {
                     coordinator_->SyncRecordings(paired_device_ids_[index]);
                 }
+            } else if (cmd >= kMenuDeviceSettingsBase && cmd <= kMenuDeviceSettingsEnd) {
+                const std::size_t index = cmd - kMenuDeviceSettingsBase;
+                if (index < paired_device_ids_.size()) {
+                    ShowDeviceSettingsDialog(paired_device_ids_[index]);
+                }
             } else if (cmd >= kMenuThemeColorBase && cmd <= kMenuThemeColorEnd) {
                 const std::size_t offset = cmd - kMenuThemeColorBase;
                 const std::size_t index = offset / kMenuOptionsPerDevice;
@@ -1033,28 +1041,40 @@ void Win32App::ShowTrayMenu() {
         const auto identity_text = FirmwareIdentityText(hardware, firmware_version);
         AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, identity_text.c_str());
         const auto* firmware = firmware_it == firmware_info_map_.end() ? nullptr : &firmware_it->second;
-        if (firmware && firmware->requires_input_firmware) {
-            AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Firmware Update Required for Voice Input");
-        }
-        if (manual_firmware_check_device_ == id || (firmware && firmware->is_checking)) {
-            AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Checking for Firmware Updates...");
-        } else if (firmware && firmware->update_available) {
-            const auto update_action = L"Update to " + Utf16(firmware->latest_version) + L"...";
-            AppendMenuW(submenu, MF_STRING, kMenuUpdateFirmwareBase + static_cast<UINT>(i), update_action.c_str());
-        } else {
-            AppendMenuW(submenu, manual_firmware_check_device_ ? (MF_STRING | MF_DISABLED) : MF_STRING,
-                        kMenuCheckFirmwareBase + static_cast<UINT>(i), L"Check for Firmware Updates...");
-            if (firmware && !firmware->required_app_version.empty()) {
-                AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Update VoiceStick First");
-            } else if (firmware && !firmware->error_message.empty()) {
-                AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Firmware Check Failed");
+        if (config_.firmware_update_prompts) {
+            if (firmware && firmware->requires_input_firmware) {
+                AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Firmware Update Required for Voice Input");
+            }
+            if (manual_firmware_check_device_ == id || (firmware && firmware->is_checking)) {
+                AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Checking for Firmware Updates...");
+            } else if (firmware && firmware->update_available) {
+                const auto update_action = L"Update to " + Utf16(firmware->latest_version) + L"...";
+                AppendMenuW(submenu, MF_STRING, kMenuUpdateFirmwareBase + static_cast<UINT>(i), update_action.c_str());
+            } else {
+                AppendMenuW(submenu, manual_firmware_check_device_ ? (MF_STRING | MF_DISABLED) : MF_STRING,
+                            kMenuCheckFirmwareBase + static_cast<UINT>(i), L"Check for Firmware Updates...");
+                if (firmware && !firmware->required_app_version.empty()) {
+                    AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Update VoiceStick First");
+                } else if (firmware && !firmware->error_message.empty()) {
+                    AppendMenuW(submenu, MF_STRING | MF_DISABLED, 0, L"Firmware Check Failed");
+                }
             }
         }
 
         AppendMenuW(submenu, MF_SEPARATOR, 0, nullptr);
+        bool has_device_action = false;
         if (info_it != device_info_map_.end() && info_it->second.offline_recording) {
             AppendMenuW(submenu, MF_STRING, kMenuSyncRecordingsBase + static_cast<UINT>(i),
                         L"Sync Offline Recordings");
+            has_device_action = true;
+        }
+        if (info_it != device_info_map_.end() && info_it->second.power_policy) {
+            AppendMenuW(submenu, MF_STRING | (connected ? 0 : MF_DISABLED),
+                        kMenuDeviceSettingsBase + static_cast<UINT>(i),
+                        L"Device Settings...");
+            has_device_action = true;
+        }
+        if (has_device_action) {
             AppendMenuW(submenu, MF_SEPARATOR, 0, nullptr);
         }
         AppendMenuW(submenu, MF_STRING, kMenuForgetBase + static_cast<UINT>(i),
@@ -1283,6 +1303,28 @@ void Win32App::ShowSettings() {
         };
     }
     settings_dialog_->Show();
+}
+
+void Win32App::ShowDeviceSettingsDialog(const std::string& device_id) {
+    const auto info = device_info_map_.find(device_id);
+    if (info == device_info_map_.end() || !info->second.power_policy) return;
+    device_settings_dialog_ = std::make_unique<DeviceSettingsDialog>(
+        instance_, hwnd_, device_id, *info->second.power_policy);
+    device_settings_dialog_->on_apply = [this, device_id](const PowerPolicy& policy) {
+        if (!ble_central_) return;
+        ble_central_->SetPowerPolicy(device_id, policy,
+                                     [this](bool ok, PowerPolicy applied, std::string error) {
+                                         DispatchToUi([this, ok, applied = std::move(applied),
+                                                       error = std::move(error)] {
+                                             if (device_settings_dialog_) {
+                                                 device_settings_dialog_->ApplyResult(ok, applied, error);
+                                             }
+                                         });
+                                     });
+    };
+    LogLine("Showing device settings VS-" + device_id);
+    device_settings_dialog_->Show();
+    device_settings_dialog_.reset();
 }
 
 void Win32App::CheckDeviceFirmwareUpdates(std::string device_id) {

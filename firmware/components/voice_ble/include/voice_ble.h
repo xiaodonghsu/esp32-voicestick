@@ -8,7 +8,10 @@
 
 #define VOICE_BLE_DEVICE_NAME_PREFIX "VS"
 #define VOICE_BLE_PROTOCOL_VERSION 2
-#define VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES 1024
+#define VOICE_BLE_MAX_CONTROL_MESSAGE_BYTES 2048
+/* Budget assumed for peers that do not advertise a larger control message
+ * size in device.get_info params (older desktop apps). */
+#define VOICE_BLE_LEGACY_MAX_CONTROL_MESSAGE_BYTES 1024
 
 /* Protocol v2 frame types */
 #define VOICE_BLE_TYPE_NOP           0x00

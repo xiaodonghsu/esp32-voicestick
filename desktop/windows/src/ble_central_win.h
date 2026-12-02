@@ -62,6 +62,9 @@ public:
     void DeleteRecording(const std::string& device_id,
                          std::uint32_t recording_id,
                          std::function<void(bool ok, std::string error)> completion) override;
+    void SetPowerPolicy(const std::string& device_id,
+                        const PowerPolicy& policy,
+                        std::function<void(bool ok, PowerPolicy applied, std::string error)> completion) override;
     void UpdateFirmware(ByteVector image,
                         const std::string& device_id,
                         std::function<void(FirmwareUpdateProgress)> progress,

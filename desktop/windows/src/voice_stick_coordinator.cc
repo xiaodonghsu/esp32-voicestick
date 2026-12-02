@@ -540,7 +540,7 @@ void VoiceStickCoordinator::HandleDeviceInfo(const DeviceInfoResult& info, const
             entry.buttons = info.buttons;
         }
         device = DeviceInfo{device_id, entry.hardware, entry.current_version, entry.buttons,
-                            info.offline_recording};
+                            info.offline_recording, info.power_policy};
     }
     ui_->SetDeviceInfo(device);
     if (!info.hardware.empty()) {
@@ -1637,6 +1637,11 @@ void VoiceStickCoordinator::CheckFirmwareFeed(std::string_view hardware, bool fo
                                                FirmwareFeedCompletion completion) {
     const auto url = FirmwareManifestClient::ManifestUrlForHardware(hardware);
     if (url.empty() || is_shutdown_) return;
+    /* Firmware update reminders disabled: never touch the manifest feed. */
+    if (!config_.firmware_update_prompts) {
+        if (completion) completion(nullptr, "");
+        return;
+    }
 
     std::thread previous_check;
     {

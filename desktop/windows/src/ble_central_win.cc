@@ -1844,6 +1844,41 @@ void BleCentralWin::DeleteRecording(const std::string& device_id,
             });
 }
 
+void BleCentralWin::SetPowerPolicy(const std::string& device_id,
+                                   const PowerPolicy& policy,
+                                   std::function<void(bool ok, PowerPolicy applied, std::string error)> completion) {
+    const auto session = FindReadySession(device_id);
+    if (!session) {
+        if (completion) completion(false, {}, "device not connected");
+        return;
+    }
+    SendRpc(device_id, session,
+            [policy](std::uint32_t rpc_id) {
+                return BleProtocol::RpcPowerSetPolicy(rpc_id, policy);
+            },
+            [this, device_id, session, policy, completion](std::optional<ControlRpcResponse> resp) mutable {
+                if (!completion) return;
+                if (!resp) {
+                    completion(false, {}, "power.set_policy timeout");
+                    return;
+                }
+                if (resp->is_error) {
+                    completion(false, {}, resp->error_code + ": " + resp->error_message);
+                    return;
+                }
+                if (!resp->power_policy) {
+                    completion(false, {}, "malformed power.set_policy response");
+                    return;
+                }
+                {
+                    std::lock_guard lock(mutex_);
+                    if (session->info) session->info->power_policy = resp->power_policy;
+                }
+                LogBleLine("Power policy applied VS-" + device_id);
+                completion(true, *resp->power_policy, {});
+            });
+}
+
 winrt::fire_and_forget BleCentralWin::PumpControlWrites(std::shared_ptr<DeviceSession> session) {
     auto lifetime = shared_from_this();
     {

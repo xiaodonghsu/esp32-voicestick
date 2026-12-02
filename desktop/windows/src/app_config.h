@@ -100,6 +100,9 @@ struct AppConfig {
     std::filesystem::path notes_directory;
     std::string speaker_name;
     bool auto_sync_recordings = true;
+    // Firmware update reminders: manifest feed checks, tray menu entries and
+    // update prompts. Disabled by default; enable via config.toml.
+    bool firmware_update_prompts = false;
 
     static std::filesystem::path ConfigDirectory();
     static std::filesystem::path ConfigPath();

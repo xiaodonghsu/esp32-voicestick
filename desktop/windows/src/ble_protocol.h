@@ -76,6 +76,29 @@ struct DeviceBatteryStatus {
     bool operator==(const DeviceBatteryStatus&) const = default;
 };
 
+struct PowerPolicyRange {
+    std::uint32_t min_value = 0;
+    std::uint32_t max_value = 0;
+};
+
+// Runtime power policy reported by firmware (device.get_info.power_policy and
+// the power.set_policy response). Ranges mirror the firmware's inclusive
+// limits and are used to validate input before sending.
+struct PowerPolicy {
+    std::uint32_t dim_after_s = 30;
+    std::uint32_t sleep_after_s = 300;
+    std::uint32_t disconnected_sleep_after_s = 60;
+    std::uint32_t active_brightness = 128;
+    std::uint32_t dim_brightness = 32;
+    PowerPolicyRange dim_after_s_range{0, 600};
+    PowerPolicyRange sleep_after_s_range{30, 86400};
+    PowerPolicyRange disconnected_sleep_after_s_range{30, 86400};
+    PowerPolicyRange active_brightness_range{1, 255};
+    PowerPolicyRange dim_brightness_range{0, 255};
+
+    bool operator==(const PowerPolicy&) const = default;
+};
+
 struct DeviceImuCapabilities {
     std::uint32_t accel_lsb_per_g = 0;
     double gyro_lsb_per_dps = 0.0;
@@ -103,6 +126,7 @@ struct DeviceInfoResult {
     }
     std::optional<DeviceImuCapabilities> imu;
     std::optional<DeviceBatteryStatus> battery;
+    std::optional<PowerPolicy> power_policy;
 
     bool SupportsProtocolV2() const;
 };
@@ -123,6 +147,7 @@ struct ControlRpcResponse {
     std::optional<DeviceInfoResult> device_info;
     std::optional<RecordingListResult> recording_list;
     std::optional<RecordingReadResult> recording_read;
+    std::optional<PowerPolicy> power_policy;
 };
 
 struct ControlEvent {
@@ -145,7 +170,7 @@ struct ControlMessage {
 
 class ControlReassembler {
 public:
-    static constexpr std::size_t kMaxMessageBytes = 1024;
+    static constexpr std::size_t kMaxMessageBytes = 2048;
     static constexpr std::chrono::milliseconds kTimeout{2000};
 
     void Reset();
@@ -174,7 +199,7 @@ struct FirmwareOtaStateEvent {
 class BleProtocol {
 public:
     static constexpr std::uint8_t protocol_version = 2;
-    static constexpr std::size_t max_control_message_bytes = 1024;
+    static constexpr std::size_t max_control_message_bytes = 2048;
 
     static constexpr const wchar_t* service_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5100";
     static constexpr const wchar_t* stream_tx_uuid = L"8f2f0b84-6e6f-4b23-88f7-3a3ceafc5101";
@@ -227,6 +252,7 @@ public:
     static std::string RpcRecordingRead(std::uint32_t id, std::uint32_t recording_id,
                                         std::uint32_t offset, std::uint32_t length);
     static std::string RpcRecordingDelete(std::uint32_t id, std::uint32_t recording_id);
+    static std::string RpcPowerSetPolicy(std::uint32_t id, const PowerPolicy& policy);
     static std::string RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text, std::string_view output = {}, bool supports_breathe = false);
     static ByteVector LegacyGetDeviceInfoPayload();
     static ByteVector LegacyUiStateReadyPayload();

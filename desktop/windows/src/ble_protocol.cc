@@ -80,6 +80,59 @@ std::optional<DeviceBatteryStatus> ParseBatteryObject(const cJSON* obj) {
     return DeviceBatteryStatus{*percent, *charging, *usb_powered};
 }
 
+std::optional<PowerPolicyRange> ParsePowerPolicyRange(const cJSON* limits, const char* name) {
+    const auto* arr = ble_json::ChildArray(limits, name);
+    if (!arr) return std::nullopt;
+    std::vector<std::uint32_t> values;
+    const cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, arr) {
+        if (!cJSON_IsNumber(item)) return std::nullopt;
+        const double value = item->valuedouble;
+        constexpr double max_exact_integer = 9007199254740991.0;
+        if (!(value >= 0 && value <= max_exact_integer && std::trunc(value) == value)) {
+            return std::nullopt;
+        }
+        values.push_back(static_cast<std::uint32_t>(value));
+    }
+    if (values.size() != 2 || values[0] > values[1]) return std::nullopt;
+    return PowerPolicyRange{values[0], values[1]};
+}
+
+std::optional<PowerPolicy> ParsePowerPolicyObject(const cJSON* obj) {
+    if (!cJSON_IsObject(obj)) return std::nullopt;
+    const auto dim = ble_json::Unsigned<std::uint32_t>(obj, "dim_after_s");
+    const auto sleep = ble_json::Unsigned<std::uint32_t>(obj, "sleep_after_s");
+    const auto disconnected = ble_json::Unsigned<std::uint32_t>(obj, "disconnected_sleep_after_s");
+    const auto active = ble_json::Unsigned<std::uint32_t>(obj, "active_brightness");
+    const auto dim_brightness = ble_json::Unsigned<std::uint32_t>(obj, "dim_brightness");
+    if (!dim || !sleep || !disconnected || !active || !dim_brightness) return std::nullopt;
+
+    PowerPolicy policy;
+    policy.dim_after_s = *dim;
+    policy.sleep_after_s = *sleep;
+    policy.disconnected_sleep_after_s = *disconnected;
+    policy.active_brightness = *active;
+    policy.dim_brightness = *dim_brightness;
+    if (const auto* limits = ble_json::ChildObject(obj, "limits")) {
+        if (const auto range = ParsePowerPolicyRange(limits, "dim_after_s")) {
+            policy.dim_after_s_range = *range;
+        }
+        if (const auto range = ParsePowerPolicyRange(limits, "sleep_after_s")) {
+            policy.sleep_after_s_range = *range;
+        }
+        if (const auto range = ParsePowerPolicyRange(limits, "disconnected_sleep_after_s")) {
+            policy.disconnected_sleep_after_s_range = *range;
+        }
+        if (const auto range = ParsePowerPolicyRange(limits, "active_brightness")) {
+            policy.active_brightness_range = *range;
+        }
+        if (const auto range = ParsePowerPolicyRange(limits, "dim_brightness")) {
+            policy.dim_brightness_range = *range;
+        }
+    }
+    return policy;
+}
+
 std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
     if (!cJSON_IsObject(result)) return std::nullopt;
     const auto proto_ver = ble_json::Unsigned<std::uint32_t>(result, "protocol_version");
@@ -144,6 +197,9 @@ std::optional<DeviceInfoResult> ParseDeviceInfoResult(const cJSON* result) {
     }
     info.offline_recording = ble_json::ChildObject(result, "offline_recording") != nullptr;
     info.has_display = ble_json::ChildObject(result, "display") != nullptr;
+    if (const auto* power_policy = ble_json::ChildObject(result, "power_policy")) {
+        info.power_policy = ParsePowerPolicyObject(power_policy);
+    }
     if (const auto* battery = ble_json::ChildObject(result, "battery")) {
         info.battery = ParseBatteryObject(battery);
     }
@@ -360,6 +416,13 @@ std::optional<ControlMessage> BleProtocol::ParseControlMessage(std::string_view 
                 read.eof = ble_json::Bool(result, "eof").value_or(false);
                 msg.rpc_response.recording_read = read;
             }
+            if (!msg.rpc_response.device_info) {
+                // power.set_policy responses carry the policy fields directly
+                // in the result object.
+                if (auto policy = ParsePowerPolicyObject(result)) {
+                    msg.rpc_response.power_policy = std::move(policy);
+                }
+            }
             return msg;
         }
         return std::nullopt;
@@ -451,7 +514,11 @@ std::vector<ByteVector> BleProtocol::EncodeControlFrames(
 }
 
 std::string BleProtocol::RpcDeviceGetInfo(std::uint32_t id) {
-    return "{\"id\":" + std::to_string(id) + ",\"method\":\"device.get_info\",\"params\":{}}";
+    /* Advertise our control-message budget so newer firmware can include the
+     * power_policy object; older firmware ignores the extra params field. */
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"device.get_info\",\"params\":{\"max_message_bytes\":" +
+           std::to_string(max_control_message_bytes) + "}}";
 }
 
 std::string BleProtocol::RpcDeviceReset(std::uint32_t id) {
@@ -522,6 +589,16 @@ std::string BleProtocol::RpcRecordingDelete(std::uint32_t id, std::uint32_t reco
     return "{\"id\":" + std::to_string(id) +
            ",\"method\":\"recording.delete\",\"params\":{\"recording_id\":" +
            std::to_string(recording_id) + "}}";
+}
+
+std::string BleProtocol::RpcPowerSetPolicy(std::uint32_t id, const PowerPolicy& policy) {
+    return "{\"id\":" + std::to_string(id) +
+           ",\"method\":\"power.set_policy\",\"params\":{"
+           "\"dim_after_s\":" + std::to_string(policy.dim_after_s) +
+           ",\"sleep_after_s\":" + std::to_string(policy.sleep_after_s) +
+           ",\"disconnected_sleep_after_s\":" + std::to_string(policy.disconnected_sleep_after_s) +
+           ",\"active_brightness\":" + std::to_string(policy.active_brightness) +
+           ",\"dim_brightness\":" + std::to_string(policy.dim_brightness) + "}}";
 }
 
 std::string BleProtocol::RpcDisplaySet(std::uint32_t id, std::string_view scene, std::string_view text,

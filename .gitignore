@@ -20,6 +20,7 @@ node_modules/
 website/dist/
 firmware/.vscode/
 /.vscode/settings.json
+/.deveco/
 /voice-stick-cloud/
 sdkconfig
 docs/cat_sprites/

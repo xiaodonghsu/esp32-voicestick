@@ -351,6 +351,7 @@ AppConfig AppConfig::Load() {
         }
         if (auto value = TomlString(table, "speaker_name")) config.speaker_name = *value;
         if (auto value = TomlBool(table, "auto_sync_recordings")) config.auto_sync_recordings = *value;
+        if (auto value = TomlBool(table, "firmware_update_prompts")) config.firmware_update_prompts = *value;
         for (const auto& value : TomlStringArray(table, "paired_device")) {
             auto entry = ParsePairedDeviceEntry(value);
             if (!entry.device_id.empty()) config.paired_devices.push_back(entry);
@@ -403,6 +404,7 @@ void AppConfig::Save() const {
     output << "notes_directory = \"" << TomlEscape(notes_directory.string()) << "\"\n";
     output << "speaker_name = \"" << TomlEscape(speaker_name) << "\"\n";
     output << "auto_sync_recordings = " << (auto_sync_recordings ? "true" : "false") << "\n";
+    output << "firmware_update_prompts = " << (firmware_update_prompts ? "true" : "false") << "\n";
     if (!paired_devices.empty()) {
         output << "paired_device = [\n";
         for (const auto& entry : paired_devices) {

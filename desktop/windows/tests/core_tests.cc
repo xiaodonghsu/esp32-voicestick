@@ -1521,6 +1521,118 @@ void TestFileChunkFrameAndRecordingRpcParsing() {
     assert(delete_rpc.find("\"method\":\"recording.delete\"") != std::string::npos);
 }
 
+void TestPowerPolicyRpcParsing() {
+    // device.get_info response carrying power_policy.
+    auto info = BleProtocol::ParseControlMessage(
+        R"({"id":50,"result":{"protocol_version":2,"hardware":"m5stack_stick_s3",)"
+        R"("firmware_version":"0.5.0","max_message_bytes":1024,"buttons":["primary"],)"
+        R"("power_policy":{"dim_after_s":30,"sleep_after_s":300,"disconnected_sleep_after_s":60,)"
+        R"("active_brightness":128,"dim_brightness":32,)"
+        R"("limits":{"dim_after_s":[0,600],"sleep_after_s":[30,86400],)"
+        R"("disconnected_sleep_after_s":[30,86400],"active_brightness":[1,255],)"
+        R"("dim_brightness":[0,255]}}})");
+    assert(info && info->rpc_response.device_info);
+    const auto& policy = info->rpc_response.device_info->power_policy;
+    assert(policy.has_value());
+    assert(policy->dim_after_s == 30);
+    assert(policy->sleep_after_s == 300);
+    assert(policy->disconnected_sleep_after_s == 60);
+    assert(policy->active_brightness == 128);
+    assert(policy->dim_brightness == 32);
+    assert((policy->dim_after_s_range == PowerPolicyRange{0, 600}));
+    assert((policy->sleep_after_s_range == PowerPolicyRange{30, 86400}));
+    assert((policy->disconnected_sleep_after_s_range == PowerPolicyRange{30, 86400}));
+    assert((policy->active_brightness_range == PowerPolicyRange{1, 255}));
+    assert((policy->dim_brightness_range == PowerPolicyRange{0, 255}));
+
+    // get_info without power_policy (older firmware) hides the feature.
+    auto legacy_info = BleProtocol::ParseControlMessage(
+        R"({"id":51,"result":{"protocol_version":2,"hardware":"m5stack_stick_s3",)"
+        R"("firmware_version":"0.5.0","buttons":["primary"]}})");
+    assert(legacy_info && legacy_info->rpc_response.device_info);
+    assert(!legacy_info->rpc_response.device_info->power_policy.has_value());
+
+    // power.set_policy response: the result object is the policy itself.
+    auto applied = BleProtocol::ParseControlMessage(
+        R"({"id":52,"result":{"dim_after_s":60,"sleep_after_s":300,)"
+        R"("disconnected_sleep_after_s":60,"active_brightness":200,"dim_brightness":32,)"
+        R"("limits":{"dim_after_s":[0,600],"sleep_after_s":[30,86400],)"
+        R"("disconnected_sleep_after_s":[30,86400],"active_brightness":[1,255],)"
+        R"("dim_brightness":[0,255]}}})");
+    assert(applied && applied->rpc_response.power_policy.has_value());
+    assert(applied->rpc_response.power_policy->dim_after_s == 60);
+    assert(applied->rpc_response.power_policy->active_brightness == 200);
+    assert(!applied->rpc_response.device_info);
+
+    // Missing or non-integer fields do not parse as a policy.
+    auto bad = BleProtocol::ParseControlMessage(
+        R"({"id":53,"result":{"dim_after_s":60,"sleep_after_s":300,)"
+        R"("disconnected_sleep_after_s":60,"active_brightness":200}})");
+    assert(bad && !bad->rpc_response.power_policy.has_value());
+    auto fractional = BleProtocol::ParseControlMessage(
+        R"({"id":54,"result":{"dim_after_s":60.5,"sleep_after_s":300,)"
+        R"("disconnected_sleep_after_s":60,"active_brightness":200,"dim_brightness":32}})");
+    assert(fractional && !fractional->rpc_response.power_policy.has_value());
+
+    // Errors still surface as RPC errors.
+    auto invalid = BleProtocol::ParseControlMessage(
+        R"({"id":55,"error":{"code":"invalid_params","message":"dim_after_s must be 0..600"}})");
+    assert(invalid && invalid->rpc_response.is_error);
+    assert(invalid->rpc_response.error_code == "invalid_params");
+
+    const PowerPolicy defaults;
+    PowerPolicy outgoing = defaults;
+    outgoing.dim_after_s = 0;
+    outgoing.active_brightness = 255;
+    const auto rpc = BleProtocol::RpcPowerSetPolicy(56, outgoing);
+    assert(rpc.find("\"method\":\"power.set_policy\"") != std::string::npos);
+    assert(rpc.find("\"dim_after_s\":0") != std::string::npos);
+    assert(rpc.find("\"sleep_after_s\":300") != std::string::npos);
+    assert(rpc.find("\"disconnected_sleep_after_s\":60") != std::string::npos);
+    assert(rpc.find("\"active_brightness\":255") != std::string::npos);
+    assert(rpc.find("\"dim_brightness\":32") != std::string::npos);
+
+    assert(!(outgoing == defaults));
+    outgoing.dim_after_s = defaults.dim_after_s;
+    outgoing.active_brightness = defaults.active_brightness;
+    assert(outgoing == defaults);
+
+    // The get_info request advertises our control-message budget so firmware
+    // knows power_policy will fit.
+    const auto get_info_rpc = BleProtocol::RpcDeviceGetInfo(57);
+    assert(get_info_rpc.find("\"method\":\"device.get_info\"") != std::string::npos);
+    assert(get_info_rpc.find("\"max_message_bytes\":2048") != std::string::npos);
+
+    // Regression: a >1024-byte chunked get_info response carrying power_policy
+    // must reassemble and parse after the budget bump.
+    std::string big_info =
+        R"({"id":58,"result":{"protocol_version":2,"hardware":"m5stack_stick_s3",)";
+    big_info += R"("firmware_version":"0.6.1","power_policy":{"dim_after_s":30,)";
+    big_info += R"("sleep_after_s":300,"disconnected_sleep_after_s":60,)";
+    big_info += R"("active_brightness":128,"dim_brightness":32,)";
+    big_info += R"("limits":{"dim_after_s":[0,600],"sleep_after_s":[30,86400],)";
+    big_info += R"("disconnected_sleep_after_s":[30,86400],"active_brightness":[1,255],)";
+    big_info += R"("dim_brightness":[0,255]}},"buttons":[)";
+    for (int i = 0; i < 80; ++i) {
+        big_info += (i ? ",\"btn" : "\"btn") + std::to_string(i) + "\"";
+    }
+    big_info += "]}}";
+    assert(big_info.size() > 1024);
+    std::uint8_t big_msg_id = 7;
+    const auto big_frames = BleProtocol::EncodeControlFrames(big_info, 20, big_msg_id);
+    assert(big_frames.size() > 1);
+    ControlReassembler big_reassembler;
+    std::optional<std::string> big_assembled;
+    for (const auto& frame : big_frames) {
+        big_assembled = big_reassembler.Push(frame);
+    }
+    assert(big_assembled && *big_assembled == big_info);
+    const auto big_msg = BleProtocol::ParseControlMessage(*big_assembled);
+    assert(big_msg && big_msg->rpc_response.device_info);
+    assert(big_msg->rpc_response.device_info->power_policy.has_value());
+    assert(big_msg->rpc_response.device_info->power_policy->dim_after_s == 30);
+}
+
 void TestNotesWriter() {
     ScopedTempDir dir;
     NotesWriter writer(dir.path().string());
@@ -1874,6 +1986,7 @@ int main() {
     TestCoordinatorKeepsPartialForManualConfirmationAfterAsrError();
     TestCoordinatorCloudUpgradeRecoversDeviceAfterAsrError();
     TestFileChunkFrameAndRecordingRpcParsing();
+    TestPowerPolicyRpcParsing();
     TestNotesWriter();
     TestCoordinatorNotesOutputWritesMarkdown();
     TestCoordinatorNotesOutputCancelsShortPressWithoutNote();

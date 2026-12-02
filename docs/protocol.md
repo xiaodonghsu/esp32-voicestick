@@ -4,7 +4,7 @@ This document defines **Protocol v2** for communication between VoiceStick firmw
 
 ## Design Goals
 
-- **App-driven initialization and policy**: Firmware exposes pure hardware primitives (inputs, streams, display, battery) and never persists mode state across connections. Every business workflow (hold-to-talk, click-to-talk, pending confirmation, shake cancellation, swing-to-join, games) lives in the desktop app.
+- **App-driven initialization and policy**: Firmware exposes pure hardware primitives (inputs, streams, display, battery) and never persists mode state across connections. Every business workflow (hold-to-talk, click-to-talk, pending confirmation, shake cancellation, swing-to-join, games) lives in the desktop app. The one NVS exception is the hardware power policy set via `power.set_policy` (dim/sleep timeouts and brightness), which must survive deep sleep.
 - **Unified bidirectional streaming**: All real-time hardware I/O (`input`, `audio_in`, `imu`, and future `audio_out`) uses one WebRTC-inspired stream lifecycle (`stream.start` / `stream.renew` / `stream.stop`) multiplexed by `stream_id`.
 - **Clean RPC control plane**: Standard `snake_case` JSON-RPC request/response correlation (`id`) with explicit error codes and transparent MTU chunking (`0x1F`).
 - **Low latency with low idle power**: Short BLE connection intervals with high idle peripheral latency, instant uplink wake, and button-triggered local audio start with in-band DTX-compatible boundaries.
@@ -113,7 +113,8 @@ struct ControlChunkFrame {
 
 Chunking rules:
 - Chunks of one message are sent strictly in order (`0` to `chunk_count - 1`) without interleaving another `0x1F` message in the same direction.
-- Both sides support reassembling messages up to `max_message_bytes` (baseline minimum **1024 bytes**).
+- Both sides support reassembling messages up to `max_message_bytes`. The baseline minimum every implementation must accept is **1024 bytes**; current ESP firmware and Windows app use **2048 bytes**.
+- `device.get_info` requests may carry `params.max_message_bytes` declaring the app's reassembly budget. Firmware targets the response to that budget: peers that do not declare one (or declare only 1024) receive a response with the optional `power_policy` object omitted so the response stays within 1024 bytes.
 - Incomplete reassembly buffers are discarded on disconnect, on receiving a different `message_id`, or after a 2-second reassembly timeout.
 - Messages that fit in a single packet must use `0x10`.
 
@@ -257,8 +258,10 @@ Read-only query returning device identity, protocol baseline, full hardware capa
 
 Request:
 ```json
-{"id": 1, "method": "device.get_info"}
+{"id": 1, "method": "device.get_info", "params": {"max_message_bytes": 2048}}
 ```
+
+`params.max_message_bytes` is optional (older apps omit it entirely). It declares the app's control-message reassembly budget; firmware omits the optional `power_policy` object when the response would not fit, so undeclared peers still receive a response within the 1024-byte baseline.
 
 Response (StickS3 example):
 ```json
@@ -269,7 +272,21 @@ Response (StickS3 example):
     "hardware": "stick_s3",
     "firmware_version": "0.5.0",
     "device_uuid": "5a8f3b0e-2c71-4e6b-9d12-7f84b06d3ac1",
-    "max_message_bytes": 1024,
+    "max_message_bytes": 2048,
+    "power_policy": {
+      "dim_after_s": 30,
+      "sleep_after_s": 300,
+      "disconnected_sleep_after_s": 60,
+      "active_brightness": 128,
+      "dim_brightness": 32,
+      "limits": {
+        "dim_after_s": [0, 600],
+        "sleep_after_s": [30, 86400],
+        "disconnected_sleep_after_s": [30, 86400],
+        "active_brightness": [1, 255],
+        "dim_brightness": [0, 255]
+      }
+    },
     "buttons": ["primary", "secondary"],
     "streams": {
       "input": {},
@@ -435,6 +452,47 @@ Pure presentation command for boards advertising `"display"`. Firmware does not 
 - `scene`: Built-in visual state advertised in `device.get_info.display.scenes` (currently `"idle"`, `"recording"`, `"busy"`, `"error"`).
 - `text`: Optional short UTF-8 display hint/label (empty string clears custom text). Current StickS3 LVGL font renders ASCII labels directly.
 
+#### 7. `power.set_policy`
+
+Configures the device's runtime power policy: display/LED dim delay, deep-sleep timeouts, and brightness levels. Available on firmware that reports the top-level `power_policy` object in `device.get_info`; that object always carries the current values plus an inclusive `limits` object per field, and `power.set_policy` returns the same shape.
+
+```json
+// Request (every field optional; only provided fields change)
+{
+  "id": 11,
+  "method": "power.set_policy",
+  "params": {"dim_after_s": 60, "active_brightness": 200}
+}
+// Response (full policy plus limits, same shape as device.get_info.power_policy)
+{
+  "id": 11,
+  "result": {
+    "dim_after_s": 60,
+    "sleep_after_s": 300,
+    "disconnected_sleep_after_s": 60,
+    "active_brightness": 200,
+    "dim_brightness": 32,
+    "limits": {
+      "dim_after_s": [0, 600],
+      "sleep_after_s": [30, 86400],
+      "disconnected_sleep_after_s": [30, 86400],
+      "active_brightness": [1, 255],
+      "dim_brightness": [0, 255]
+    }
+  }
+}
+```
+
+- `dim_after_s`: seconds of inactivity before the display dims (`0` = never dim; the dim timer is not started).
+- `sleep_after_s`: seconds of inactivity on battery before deep sleep (ignored while USB powered/charging).
+- `disconnected_sleep_after_s`: used instead of `sleep_after_s` while no host is connected, but only when it is shorter.
+- `active_brightness`: display/LED duty while active (`1..255`).
+- `dim_brightness`: duty while dimmed (`0` = screen fully off).
+- Validation is atomic: any missing, non-integer, or out-of-`limits` field returns `invalid_params` and **nothing** is changed or persisted.
+- On success the new policy is **persisted in NVS** (namespace `voice_power`) — the deliberate exception to volatile device state, since deep sleep reboots the device — and applied immediately: the current dim state is kept, its duty refreshed, and the dim/deep-sleep timers restarted with the new timeouts.
+- Requires a request `id`; notifications are silently ignored. Returns `busy` while OTA is active and `internal` if the NVS write fails. `device.reset`, disconnect, and reconnection do not clear the policy.
+- Compatibility: old apps never send it; new apps talking to firmware whose `device.get_info` omits `power_policy` must hide the corresponding settings UI.
+
 ---
 
 ### Offline Recordings
@@ -453,7 +511,7 @@ Firmware advertising the top-level `offline_recording` capability in `device.get
 
 Clips are captured to a PSRAM ring buffer and flushed to the `storage` FATFS partition on disconnect/low memory, so they survive reboot. Devices have no wall clock; clips are ordered oldest-first and clients stamp sync time when importing.
 
-#### 7. `recording.list`
+#### 8. `recording.list`
 
 Pages through stored clips, oldest first. Server-side page limit is **12 items**.
 
@@ -477,7 +535,7 @@ Pages through stored clips, oldest first. Server-side page limit is **12 items**
 - `source` is `"psram"` (volatile, pending flush) or `"flash"` (persisted).
 - Clients page with `offset` until `offset + recordings.length >= total`.
 
-#### 8. `recording.read`
+#### 9. `recording.read`
 
 Streams up to `length` bytes (1..65536) of a clip starting at `offset` as `0x05` file chunk frames on `stream_tx`, then returns the summary response:
 
@@ -492,7 +550,7 @@ Streams up to `length` bytes (1..65536) of a clip starting at `offset` as `0x05`
 - Errors: `invalid_params` (bad/missing numbers), `not_found` (unknown or concurrently deleted clip id).
 - Only one `recording.read` may be in flight per connection; concurrent reads return `busy`.
 
-#### 9. `recording.delete`
+#### 10. `recording.delete`
 
 Permanently removes a stored clip (freeing PSRAM or the flash file):
 
@@ -694,10 +752,10 @@ Replenishes downlink frame credits as the device drains its playback buffer:
 
 ### Runtime Reset & Deep Sleep
 
-- **Non-persistent runtime state**: NVS stores only `device_uuid` and BLE bonds/owner. Active streams, display state, and connection parameters are strictly volatile.
+- **Non-persistent runtime state**: NVS stores only `device_uuid`, BLE bonds/owner, and the power policy set via `power.set_policy` (a deliberate exception — power policy is hardware configuration that must survive deep sleep, which is a reboot). Active streams, display state, and connection parameters are strictly volatile.
 - **Disconnect**: Firmware immediately stops all streams, powers off sensors/microphone, and resets display to default idle.
 - **Deep sleep**:
-  - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage.
+  - StickS3 dims the display after 30 seconds of idle time and enters deep sleep on battery after 5 minutes (or 1 minute while disconnected). While USB powered or charging, it stays at the dimmed stage. These timeouts and both brightness levels are the **defaults** of the runtime-configurable, NVS-persisted power policy (see `power.set_policy`).
   - VoiceStick C3 turns off its status LED while waiting for the host and enters deep sleep after 60 minutes idle on battery (or 1 minute while disconnected).
   - Active leased streams (`imu`), active audio capture, or OTA prevent deep sleep.
   - Waking from deep sleep via the front button boots cleanly, reconnects BLE, and goes through the standard App initialization handshake before any voice or game streams run.
@@ -715,7 +773,7 @@ VoiceStick follows the same BLE power strategy as modern BLE mice: keep a short 
 - **OTA link (bulk downlink)**: `interval = 15–30 ms`, `slave_latency = 0`, `supervision_timeout = 4 s`.
   - Held continuously while **OTA is active** (from `OtaBeginFrame` until reboot, abort, or error), because OTA transfers megabytes of host-to-device downlink data that would otherwise be throttled by `slave_latency`.
   - On OTA abort or error, firmware immediately returns to the normal `slave_latency = 30` link.
-- **Display dim decoupled**: Display dimming (30 seconds of inactivity on screen-equipped boards) is managed independently of BLE connection parameters.
+- **Display dim decoupled**: Display dimming (configurable via `power.set_policy`, default 30 seconds of inactivity on screen-equipped boards) is managed independently of BLE connection parameters.
 
 ### Concurrent Stream TX Priority
 

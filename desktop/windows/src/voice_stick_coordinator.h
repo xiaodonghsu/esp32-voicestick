@@ -38,6 +38,7 @@ struct DeviceInfo {
     std::string firmware_version;
     std::optional<std::vector<std::string>> buttons;
     bool offline_recording = false;
+    std::optional<PowerPolicy> power_policy;
 };
 
 struct FirmwareUpdateProgress {
@@ -87,6 +88,11 @@ public:
     virtual void DeleteRecording(const std::string& device_id,
                                  std::uint32_t recording_id,
                                  std::function<void(bool ok, std::string error)> completion) {}
+    // Runtime device power policy (firmware advertising power_policy in
+    // device.get_info). |applied| carries the policy echoed by the firmware.
+    virtual void SetPowerPolicy(const std::string& device_id,
+                                const PowerPolicy& policy,
+                                std::function<void(bool ok, PowerPolicy applied, std::string error)> completion) {}
     virtual void UpdateFirmware(ByteVector image,
                                 const std::string& device_id,
                                 std::function<void(FirmwareUpdateProgress)> progress,
